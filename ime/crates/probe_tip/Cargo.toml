@@ -1,0 +1,11 @@
+[package]
+name = "probe_tip"
+version = "0.0.1"
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+windows.workspace = true
+windows-core.workspace = true

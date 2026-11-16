@@ -1,0 +1,9 @@
+[package]
+name = "tsfctl"
+version = "0.0.1"
+edition.workspace = true
+
+[dependencies]
+windows.workspace = true
+windows-core.workspace = true
+windows-registry = "0.6"

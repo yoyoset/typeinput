@@ -1,0 +1,3 @@
+# 被注入进各种进程的 DLL 不依赖 VC 运行库(游戏/老软件的运行库环境不可控)
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

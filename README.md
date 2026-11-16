@@ -1,0 +1,94 @@
+# TypeInput(工作名)
+
+**AI 时代的本地中文输入法:自有 Rust 前端 + 可替换的 Rime 引擎 + 旁路的本地 AI 服务。**
+
+*English summary: a Windows Chinese IME built as a thin Rust TSF text service (`tip.dll`) plus a per-user
+server that drives librime over a named pipe. The data format stays Rime-compatible, the engine sits behind
+a trait, and a local AI service is planned as a side channel that never sits in the key path. Early stage:
+typing works in Notepad and in a game (Diablo II: Resurrected) that other open-source IMEs struggle with;
+docs are in Chinese.*
+
+## 为什么做
+
+起因是一个具体的问题:小狼毫在暗黑破坏神 2 重制版(D2R)的聊天框里"不能输入"。查下来发现它其实是账户部署问题
+(见 [docs/p0-probe.md](docs/p0-probe.md)),但这个过程暴露了更根本的事——想做的几件事全部卡在**前端层**:
+
+- 按上下文重排候选、上屏后整句纠错,都需要读/改应用里的文字,只有前端能做;
+- 候选异步刷新(模型算完再更新),librime 没有这种机制;
+- 游戏等 UILess 应用的候选窗策略是前端行为。
+
+所以决定自己掌握前端,引擎和数据继续用现成的(Rime 格式的寿命最长,Android/iOS/macOS/Linux 前端都读它)。
+
+## 现状
+
+| 阶段 | 状态 |
+|---|---|
+| P0 探针:量出 TSF 在真实应用(含 D2R)里的行为 | ✅ [p0-probe.md](docs/p0-probe.md) |
+| P1 能打字:tip.dll + server.exe + librime + 候选窗 | ✅ 核心完成,记事本和 D2R 里验证过 [p1-frontend.md](docs/p1-frontend.md) |
+| P1.5 完善:万象、词库积累与跨账户同步、简繁/中英、表情、候选窗打磨 | 进行中 [roadmap.md](docs/roadmap.md) |
+| P2~P4 本地 AI:候选重排、整句纠错 | 未开始 |
+| P5 安装包、签名、x86 | 未开始 |
+
+**这是早期开发版本,还不能当成品使用**:没有安装程序(用开发脚本部署,要管理员权限)、没有代码签名、
+候选窗没有鼠标点选、只做了 x64。已知限制全部显式列在 [p1-frontend.md](docs/p1-frontend.md) 第 6 节。
+
+## 结构
+
+```
+应用进程 ── tip.dll(薄)── 命名管道(带版本号的协议,每个 Windows 账户一条)── server.exe ── librime(经 Engine trait)
+                                                                           └── 候选窗(GDI)
+                                                                           └── (规划)AI 客户端 ── 本地模型服务
+```
+
+- **数据层**:Rime 格式,不动。**引擎层**:librime C API 包在 `Engine` trait 后面,以后可换。
+- **按键路径确定且快;AI 永远在旁路**,模型慢/崩/没启动,打字退回普通 Rime。
+- **全部本地**,不联网。
+- 设计细节和取舍:[docs/architecture.md](docs/architecture.md)。
+
+## 构建与试用
+
+前置:Windows 10/11 x64、Rust(MSVC 工具链)、**已安装的小狼毫**(本项目直接加载它自带的 `rime.dll`,
+默认路径 `C:\Program Files\Rime\weasel-0.17.4`;不随仓库分发)。
+
+```
+cd ime
+cargo test --workspace      # 没装小狼毫时,依赖 rime.dll 的测试自动跳过
+cargo build
+
+# 部署(管理员 PowerShell;会往 C:\Program Files\TypeInput 复制文件并登记输入法,每次换个 -Name):
+powershell -ExecutionPolicy Bypass -File tools\install_tip.ps1 -Name tip_r1.dll
+```
+
+然后在"设置 → 时间和语言 → 语言和区域 → 中文(简体)→ 键盘"里能看到 **TypeInput**,`Win+空格` 切换。
+首次使用时 server 由 tip 自动拉起,新账户第一次会在后台部署 Rime(约 19 秒),期间按键照常输入英文。
+
+撤销:管理员运行 `"C:\Program Files\TypeInput\tsfctl.exe" uninstall --machine --tip=main`,并删除 HKLM `Run` 里的 `TypeInputServer`(如果用过 `-Autostart`)。
+
+> ⚠️ 这会把一个**未签名的 DLL 注册为系统输入法**并被注入到你切换到它的应用里。只在你理解后果的机器上试。
+
+回归测试:`ime/target/debug/tsfhost.exe --tip main --keys nihao --then space` 应得到"你好";
+日志用 `dbgview.exe typeinput 600` 收集(先于被测应用启动)。
+
+## 仓库布局
+
+| 路径 | 内容 |
+|---|---|
+| `ime/` | Rust 工作区:`proto` `engine` `ipc` `server` `tip`(正式)+ `probe_tip` `tsfctl` `tsfhost` `dbgview`(探针与工具) |
+| `tools/` | Python 脚本:直接驱动 `rime.dll` 做基线测评、延迟分析、无弹窗部署/同步(Rime 基线数据的来源) |
+| `docs/` | 架构、调研与基线实测、P0/P1 记录、路线图、[踩坑记录](docs/lessons.md) |
+
+## 文档
+
+- [架构](docs/architecture.md) · [P1 实现说明](docs/p1-frontend.md) · [路线图](docs/roadmap.md)
+- [P0 探针实测](docs/p0-probe.md) · [踩坑与更正记录](docs/lessons.md) · [调研与基线(历史)](docs/research.md)
+
+## 致谢与关系
+
+- [Rime / librime](https://rime.im)(BSD-3-Clause)提供引擎;[万象拼音](https://github.com/amzxyz/rime-wanxiang) 提供方案与语法模型思路。
+- 读过小狼毫(Weasel)的候选列表实现来核对 TSF 行为,**没有复制它的代码**。新酷音 `windows-chewing-tsf`、水杉 `msime-windows`
+  作为 Rust/TSF 先例被调研过(见 architecture.md 来源)。
+- 本项目与上述项目没有隶属关系。
+
+## 许可证
+
+[MIT](LICENSE)。(发布前请确认:如果以后借鉴 GPL 项目的代码,分发时整个项目需要按 GPL 处理。)

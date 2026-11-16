@@ -1,0 +1,9 @@
+[package]
+name = "ipc"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+proto = { path = "../proto" }
+windows = { workspace = true }
