@@ -36,6 +36,9 @@ pub enum Request {
     /// tip 报告光标矩形(屏幕坐标)和"服务端是否该自己画候选窗"。
     Pos { session: u32, visible: bool, x: i32, y: i32, h: i32 },
     Bye { session: u32 },
+    /// 取当前应显示的内容(含异步算出来的纠错候选)。服务端没有主动推送通道时,前端用它拉取:
+    /// 测试用它验证异步结果;游戏这类 UILess 应用靠它(定时拉取)才能显示稍后才算出的纠错候选。
+    Poll { session: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -165,6 +168,10 @@ pub fn encode_request(r: &Request) -> Vec<u8> {
             w.u8(7);
             w.u32(*session);
         }
+        Request::Poll { session } => {
+            w.u8(8);
+            w.u32(*session);
+        }
     }
     w.0
 }
@@ -183,6 +190,7 @@ pub fn decode_request(buf: &[u8]) -> Result<Request, Result<u8, DecodeError>> {
             5 => Request::Select { session: r.u32()?, index: r.u32()? },
             6 => Request::Pos { session: r.u32()?, visible: r.bool()?, x: r.i32()?, y: r.i32()?, h: r.i32()? },
             7 => Request::Bye { session: r.u32()? },
+            8 => Request::Poll { session: r.u32()? },
             _ => return Ok(None),
         }))
     })();
@@ -318,6 +326,7 @@ mod tests {
         rt_req(Request::Select { session: 1, index: 3 });
         rt_req(Request::Pos { session: 1, visible: true, x: -100, y: 2000, h: 18 });
         rt_req(Request::Bye { session: 9 });
+        rt_req(Request::Poll { session: 4 });
     }
 
     #[test]

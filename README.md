@@ -66,6 +66,20 @@ powershell -ExecutionPolicy Bypass -File tools\install_tip.ps1 -Name tip_r1.dll
 
 > ⚠️ 这会把一个**未签名的 DLL 注册为系统输入法**并被注入到你切换到它的应用里。只在你理解后果的机器上试。
 
+**接入万象 + D2R 词库层**(可选,需要你已经部署过万象的 Rime 用户目录):
+
+```
+# 1. 复制一份万象用户目录给 TypeInput 专用(不要和小狼毫共用,用户词库同一时间只能有一个进程打开)
+robocopy "%APPDATA%\Rime" "%APPDATA%\TypeInput\rime_wanxiang" /E /XD "*.userdb" sync log
+# 2. 叠词库层(可加 --fuzzy z_zh,en_eng 开模糊音)
+python -I tools\rime_layer.py "%APPDATA%\TypeInput\rime_wanxiang"
+# 3. 写 %APPDATA%\TypeInput\config.txt:
+#      schema = wanxiang
+#      rime_user_dir = %APPDATA%\TypeInput\rime_wanxiang
+```
+
+注意:接万象后新建会话要 0.5 秒左右,tip 在后台连接,所以**刚激活输入法的前半秒按键会放行**成原始字母。
+
 回归测试:`ime/target/debug/tsfhost.exe --tip main --keys nihao --then space` 应得到"你好";
 日志用 `dbgview.exe typeinput 600` 收集(先于被测应用启动)。
 
@@ -74,12 +88,13 @@ powershell -ExecutionPolicy Bypass -File tools\install_tip.ps1 -Name tip_r1.dll
 | 路径 | 内容 |
 |---|---|
 | `ime/` | Rust 工作区:`proto` `engine` `ipc` `server` `tip`(正式)+ `probe_tip` `tsfctl` `tsfhost` `dbgview`(探针与工具) |
-| `tools/` | Python 脚本:直接驱动 `rime.dll` 做基线测评、延迟分析、无弹窗部署/同步(Rime 基线数据的来源) |
+| `data/rime/` | 叠在万象之上的数据层:D2R 词库 `d2r.tsv`、常见错误输入 `typo.tsv`(可审阅的纯文本) |
+| `tools/` | Python 脚本:直接驱动 `rime.dll` 做基线测评、延迟分析、无弹窗部署/同步;`rime_layer.py` 叠词库层、`rime_layer_check.py` 用真 librime 验证 |
 | `docs/` | 架构、调研与基线实测、P0/P1 记录、路线图、[踩坑记录](docs/lessons.md) |
 
 ## 文档
 
-- [架构](docs/architecture.md) · [P1 实现说明](docs/p1-frontend.md) · [路线图](docs/roadmap.md)
+- [架构](docs/architecture.md) · [P1 实现说明](docs/p1-frontend.md) · [路线图](docs/roadmap.md) · [错打纠正](docs/typo-correction.md)
 - [P0 探针实测](docs/p0-probe.md) · [踩坑与更正记录](docs/lessons.md) · [调研与基线(历史)](docs/research.md)
 
 ## 致谢与关系

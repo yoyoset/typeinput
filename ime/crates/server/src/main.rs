@@ -11,13 +11,87 @@ mod log;
 mod ui;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use engine::config::{parse_kv, Config};
 use engine::rime::{InitOptions, RimeEngine};
 use proto::{Request, Response};
 
 type SharedCore = Arc<Mutex<core::Core<RimeEngine>>>;
+
+/// 每处理一次会改变输入的请求就加一(在拿引擎锁**之前**加)。纠错线程靠它判断"用户是不是又按键了",
+/// 并且在用户的键还在排队等锁时就能立刻让出引擎。
+static KEY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 用户停顿多久才开始算纠错:连续打字时不算,避免和打字争引擎。
+const CORRECTION_IDLE: Duration = Duration::from_millis(150);
+
+/// 纠错线程的待办:(会话, 最后一次键的时刻)。
+struct Trigger {
+    pending: Mutex<Option<(u32, Instant)>>,
+    cv: Condvar,
+}
+
+impl Trigger {
+    fn notify(&self, session: u32) {
+        *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = Some((session, Instant::now()));
+        self.cv.notify_one();
+    }
+}
+
+/// 错打纠正的后台线程:用户停顿后,对当前输入生成变体、用探测会话逐个查引擎,把提议追加到候选里。
+/// 为什么在后台:一次要查几十个变体,每个要打若干个键(实测整个过程 ~0.5 s),放进按键路径会卡打字。
+/// 锁的粒度:每查一个变体才拿一次引擎锁(~几十 ms),用户又按键就立刻放弃,所以最坏只让一个键多等一个变体的时间。
+fn corrector(core: SharedCore, ui: ui::UiHandle, trig: Arc<Trigger>) {
+    use engine::typo::{propose, Params};
+    loop {
+        let (session, when) = {
+            let mut g = trig.pending.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if let Some(p) = *g {
+                    break p;
+                }
+                g = trig.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+        };
+        let due = when + CORRECTION_IDLE;
+        let now = Instant::now();
+        if now < due {
+            std::thread::sleep(due - now);
+        }
+        {
+            // 睡的时候又来了新键(待办被覆盖)就重新等,不处理旧的
+            let mut g = trig.pending.lock().unwrap_or_else(|p| p.into_inner());
+            if *g != Some((session, when)) {
+                continue;
+            }
+            *g = None;
+        }
+        let seq0 = KEY_SEQ.load(Ordering::SeqCst);
+        let (job, words) = {
+            let mut g = core.lock().unwrap_or_else(|p| p.into_inner());
+            (g.correction_job(session), g.words())
+        };
+        let (Some(job), Some(words)) = (job, words) else { continue };
+        let t0 = Instant::now();
+        let mut lookup = |v: &str| core.lock().unwrap_or_else(|p| p.into_inner()).probe_query(v);
+        let cancel = || KEY_SEQ.load(Ordering::SeqCst) != seq0;
+        // 首选只覆盖了部分输入时,当前页的候选不是对整个输入的解释,不拿它们的词频去压制纠错
+        let existing: Vec<String> = if job.top0_covers_input { job.page.clone() } else { Vec::new() };
+        let props = propose(&job.input, &existing, &words, &Params::default(), &mut lookup, &cancel);
+        if props.is_empty() || cancel() {
+            continue;
+        }
+        let texts: Vec<String> = props.into_iter().map(|p| p.text).collect();
+        log::log(&format!("纠错 {:?}(首选 {:?})→ {:?},耗时 {:?}", job.input, job.top0, texts, t0.elapsed()));
+        let cmd = core.lock().unwrap_or_else(|p| p.into_inner()).set_corrections(job.session, job.gen, texts);
+        if let Some(c) = cmd {
+            ui.send(c);
+        }
+    }
+}
 
 fn env_lookup(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
@@ -76,7 +150,16 @@ fn start_engine(core: SharedCore, cfg: Config) {
             // 用我们自己写的标记文件判断"部署完成",不用 build/default.yaml:部署中途被杀时 default.yaml 已经存在,
             // 但编译结果不完整(P1 测试里就遇到过一次)
             let marker = cfg.user_dir.join("build").join(".typeinput_deployed");
-            let deployed = marker.exists();
+            let marker_time = std::fs::metadata(&marker).and_then(|m| m.modified()).ok();
+            // 用户目录顶层的 yaml(自定义配置、词库层生成的词典等)比标记新,就要重新部署
+            let sources: Vec<std::time::SystemTime> = std::fs::read_dir(&cfg.user_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().extension().map(|x| x == "yaml").unwrap_or(false))
+                .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
+                .collect();
+            let deployed = !engine::config::needs_deploy(marker_time, sources);
             let t0 = std::time::Instant::now();
             log::log(&format!("引擎初始化开始 rime={} shared={} user={} deploy={}", rime_dll.display(), cfg.shared_dir.display(), cfg.user_dir.display(), !deployed));
             let r = RimeEngine::new(&InitOptions { rime_dll: &rime_dll, shared_dir: &cfg.shared_dir, user_dir: &cfg.user_dir, log_dir: &cfg.log_dir, deploy: !deployed });
@@ -88,7 +171,20 @@ fn start_engine(core: SharedCore, cfg: Config) {
                     }
                     let mut g = core.lock().unwrap_or_else(|p| p.into_inner());
                     g.set_engine(e);
+                    g.prepare_sessions(); // 引擎晚于连接就绪时,给已连上的会话补建
                     g.make_spare(); // 同时把词典等预热进内存
+                    g.make_probe(); // 错打纠正的探测会话
+                    // 词频表(rime_layer.py 生成);没有就不做错打纠正,其它功能照常
+                    drop(g);
+                    match std::fs::read_to_string(cfg.user_dir.join("typeinput_words.tsv")) {
+                        Ok(text) => {
+                            let t = engine::typo::WordTable::parse(&text, 1);
+                            log::log(&format!("词频表 {} 条,错打纠正已启用", t.len()));
+                            core.lock().unwrap_or_else(|p| p.into_inner()).set_words(Arc::new(t));
+                        }
+                        Err(_) => log::log("没有 typeinput_words.tsv,错打纠正未启用(运行 tools/rime_layer.py 生成)"),
+                    }
+                    let g = core.lock().unwrap_or_else(|p| p.into_inner());
                     log::log(&format!("预热完成,总耗时 {:?}", t0.elapsed()));
                 }
                 // 引擎起不来时 server 继续跑、所有键放行:用户能继续正常打字(英文),而不是被卡死
@@ -98,7 +194,7 @@ fn start_engine(core: SharedCore, cfg: Config) {
         .expect("启动引擎线程");
 }
 
-fn serve(mut pipe: std::fs::File, core: SharedCore, ui: ui::UiHandle) {
+fn serve(mut pipe: std::fs::File, core: SharedCore, ui: ui::UiHandle, trig: Arc<Trigger>) {
     let mut mine: Vec<u32> = Vec::new();
     loop {
         let frame = match proto::read_frame(&mut pipe) {
@@ -109,7 +205,15 @@ fn serve(mut pipe: std::fs::File, core: SharedCore, ui: ui::UiHandle) {
         let (resp, cmd) = match proto::decode_request(&frame) {
             Ok(req) => {
                 let is_hello = matches!(req, Request::Hello { .. });
+                // 会改变输入状态的请求:先让纠错线程放弃手上的活,再去拿引擎锁
+                if matches!(req, Request::Key { .. } | Request::Select { .. } | Request::Clear { .. } | Request::Focus { .. } | Request::Bye { .. }) {
+                    KEY_SEQ.fetch_add(1, Ordering::SeqCst);
+                }
+                let session_of_key = if let Request::Key { session, .. } = &req { Some(*session) } else { None };
                 let (r, c) = core.lock().unwrap_or_else(|p| p.into_inner()).handle(req);
+                if let (Some(sess), Response::Key { ui: Some(_), .. }) = (session_of_key, &r) {
+                    trig.notify(sess); // 还在组词:停顿后算纠错
+                }
                 if is_hello {
                     if let Response::HelloAck { session, .. } = &r {
                         mine.push(*session);
@@ -130,12 +234,6 @@ fn serve(mut pipe: std::fs::File, core: SharedCore, ui: ui::UiHandle) {
         if proto::write_frame(&mut pipe, &proto::encode_response(&resp)).is_err() {
             break;
         }
-        // 应答已发出,再补备用会话(不在按键路径上)
-        let mut g = core.lock().unwrap_or_else(|p| p.into_inner());
-        if g.wants_spare() {
-            g.make_spare();
-        }
-        drop(g);
     }
     let mut g = core.lock().unwrap_or_else(|p| p.into_inner());
     for s in mine {
@@ -168,6 +266,11 @@ fn main() {
 
     let core: SharedCore = Arc::new(Mutex::new(core::Core::new(&cfg.schema)));
     let ui = ui::spawn();
+    let trig = Arc::new(Trigger { pending: Mutex::new(None), cv: Condvar::new() });
+    {
+        let (c, u, t) = (core.clone(), ui.clone(), trig.clone());
+        std::thread::Builder::new().name("corrector".into()).spawn(move || corrector(c, u, t)).expect("启动纠错线程");
+    }
     start_engine(core.clone(), cfg);
 
     let name = ipc::pipe_name_for(&inst);
@@ -176,8 +279,8 @@ fn main() {
     loop {
         match ipc::accept(&name, &sddl) {
             Ok(pipe) => {
-                let (c, u) = (core.clone(), ui.clone());
-                std::thread::Builder::new().name("client".into()).spawn(move || serve(pipe, c, u)).ok();
+                let (c, u, t) = (core.clone(), ui.clone(), trig.clone());
+                std::thread::Builder::new().name("client".into()).spawn(move || serve(pipe, c, u, t)).ok();
             }
             Err(e) => {
                 log::log(&format!("accept 失败: {e}"));

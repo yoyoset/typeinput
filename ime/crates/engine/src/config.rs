@@ -96,9 +96,35 @@ impl Config {
     }
 }
 
+/// 要不要重新部署:没有部署标记,或者有任何源文件(用户目录里的 yaml)比标记新。
+///
+/// 为什么看时间而不是只看标记存在:词库层工具改了 yaml 之后,正在运行的应用里的 tip 会在 1 秒内把被杀掉的 server
+/// 重新拉起,新 server 可能抢在工具写完之前启动——只看"标记存在"就会漏掉这次更新(实测遇到过,
+/// 表现是新词库没生效、server 日志里 deploy=false)。
+pub fn needs_deploy(marker: Option<std::time::SystemTime>, sources: impl IntoIterator<Item = std::time::SystemTime>) -> bool {
+    match marker {
+        None => true,
+        Some(m) => sources.into_iter().any(|s| s > m),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn t(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn deploy_decision() {
+        assert!(needs_deploy(None, [t(1)]), "没有标记 → 部署");
+        assert!(needs_deploy(None, []), "没有标记、也没有源文件 → 仍然部署(全新目录)");
+        assert!(!needs_deploy(Some(t(10)), [t(1), t(10)]), "标记不比源文件旧 → 不部署");
+        assert!(needs_deploy(Some(t(10)), [t(1), t(11)]), "有源文件比标记新 → 重新部署");
+        assert!(!needs_deploy(Some(t(10)), []));
+    }
 
     fn lk(n: &str) -> Option<String> {
         match n {

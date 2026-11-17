@@ -87,12 +87,22 @@ fn err_str<T>(r: &Result<T>) -> String {
 }
 
 // ---------------------------------------------------------------- 与 server 的连接
+/// 与 server 的连接。
+///
+/// 连接(含 Hello)在**后台线程**里做:接万象后实测新建引擎会话要 530~600 ms(加载词典和 20 个 Lua),
+/// 而按键路径的超时只有 250 ms。如果在按键线程里同步连接,第一个键必超时,连接被当成故障断开,键被放行成原始字母。
+/// 连接完成之前的按键一律放行给应用;完成后下一个键起正常工作。
 struct Link {
     client: Option<ipc::Client>,
     session: u32,
     next_try: Instant,
-    last_spawn: Option<Instant>,
+    /// 后台线程连好后放在这里,按键线程下次 ensure 时领走。
+    pending: Arc<Mutex<Option<(ipc::Client, u32)>>>,
+    connecting: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// 进程内限频拉起 server(多个线程各有一份 Link,拉起次数要全进程共享)。
+static LAST_SPAWN: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn pipe_name() -> Option<&'static str> {
     static NAME: OnceLock<Option<String>> = OnceLock::new();
@@ -138,7 +148,13 @@ fn spawn_server() {
 
 impl Link {
     fn new() -> Link {
-        Link { client: None, session: 0, next_try: Instant::now(), last_spawn: None }
+        Link {
+            client: None,
+            session: 0,
+            next_try: Instant::now(),
+            pending: Arc::new(Mutex::new(None)),
+            connecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
     }
 
     fn drop_conn(&mut self, why: &str) {
@@ -149,40 +165,53 @@ impl Link {
         self.next_try = Instant::now() + RECONNECT_EVERY;
     }
 
+    /// 连接可用返回 true;否则(必要时)在后台发起连接并返回 false,**绝不阻塞按键线程**。
     fn ensure(&mut self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
         if self.client.is_some() {
             return true;
         }
-        if Instant::now() < self.next_try {
+        if let Some((c, s)) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.client = Some(c);
+            self.session = s;
+            return true;
+        }
+        if self.connecting.load(SeqCst) || Instant::now() < self.next_try {
             return false;
         }
         self.next_try = Instant::now() + RECONNECT_EVERY;
         let Some(name) = pipe_name() else { return false };
-        match ipc::Client::connect(name) {
-            Ok(mut c) => {
-                let hello = Request::Hello { version: proto::VERSION, pid: std::process::id(), exe: exe_name().to_string() };
-                match c.call(&hello, Duration::from_millis(500)) {
-                    Ok(Response::HelloAck { session, version }) => {
-                        ods(&format!("已连接 server session={session} 协议 v{version}"));
-                        self.session = session;
-                        self.client = Some(c);
-                        true
+        self.connecting.store(true, SeqCst);
+        let (pending, connecting) = (self.pending.clone(), self.connecting.clone());
+        let r = std::thread::Builder::new().name("typeinput-connect".into()).spawn(move || {
+            match ipc::Client::connect(name) {
+                Ok(mut c) => {
+                    let hello = Request::Hello { version: proto::VERSION, pid: std::process::id(), exe: exe_name().to_string() };
+                    // Hello 的应答要等 server 建好引擎会话,实测 ~600 ms;这里在后台所以可以等得久一点
+                    match c.call(&hello, Duration::from_secs(5)) {
+                        Ok(Response::HelloAck { session, version }) => {
+                            ods(&format!("已连接 server session={session} 协议 v{version}"));
+                            *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((c, session));
+                        }
+                        other => ods(&format!("Hello 失败: {other:?}")),
                     }
-                    other => {
-                        ods(&format!("Hello 失败: {other:?}"));
-                        false
+                }
+                Err(_) => {
+                    // server 没起来:限频拉起一次(正常情况由登录自启项启动,这里只是兜底)
+                    let mut g = LAST_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.map(|t| t.elapsed() > SPAWN_EVERY).unwrap_or(true) {
+                        *g = Some(Instant::now());
+                        drop(g);
+                        spawn_server();
                     }
                 }
             }
-            Err(_) => {
-                // server 没起来:限频拉起一次(正常情况由登录自启项启动,这里只是兜底)
-                if self.last_spawn.map(|t| t.elapsed() > SPAWN_EVERY).unwrap_or(true) {
-                    self.last_spawn = Some(Instant::now());
-                    spawn_server();
-                }
-                false
-            }
+            connecting.store(false, SeqCst);
+        });
+        if r.is_err() {
+            self.connecting.store(false, SeqCst);
         }
+        false
     }
 
     fn call(&mut self, make: impl FnOnce(u32) -> Request, timeout: Duration) -> Option<Response> {
@@ -437,6 +466,8 @@ fn do_activate(this: &Tip_Impl, ptim: Ref<ITfThreadMgr>, tid: u32, flags: u32) -
         st.tm = Some(tm.clone());
         st.tid = tid;
         st.flags = flags;
+        // 激活时就在后台开始连接,用户第一次按键时通常已经连好
+        st.link.ensure();
     }
     ods(&format!("Activate tid={tid} flags={flags:#x} UILess={}", flags & TF_TMAE_UIELEMENTENABLEDONLY != 0));
     Ok(())

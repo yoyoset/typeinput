@@ -7,6 +7,8 @@
 pub mod config;
 pub mod keymap;
 pub mod rime;
+pub mod syllables;
+pub mod typo;
 
 pub use proto::Cand;
 
@@ -22,6 +24,9 @@ pub struct Snapshot {
     pub highlighted: usize,
     pub page: usize,
     pub last_page: bool,
+    /// 高亮候选是否覆盖了全部输入(librime 的 composition.sel_end >= length)。
+    /// 候选只吃掉输入前半截时为 false,如 `xuexiiao` 的首选"学习"只对应 `xuexi`。
+    pub covered: bool,
 }
 
 pub trait Engine {
@@ -37,4 +42,6 @@ pub trait Engine {
     /// 选当前页第 index 个候选(0 起)。
     fn select_on_page(&mut self, sid: SessionId, index: usize) -> bool;
     fn select_schema(&mut self, sid: SessionId, schema: &str) -> bool;
+    /// 当前输入的原始按键串(如 `nihap`),没有输入返回空串。
+    fn raw_input(&mut self, sid: SessionId) -> String;
 }
