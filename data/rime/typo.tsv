@@ -1,0 +1,15 @@
+# 常见错误输入 → 正确词。会写进 custom_phrase.dict.yaml(万象的"置顶/自定义编码"机制)。
+#
+# 格式:错误的编码 <TAB> 正确的词 <TAB> 权重(可省略,默认 5)
+# 为什么不用 librime 的 enable_correction:实测它会把正确输入改错(见 docs/research.md 第 7 节)。
+# 这里是"精确匹配、只收你确认过的错误",不会误伤正确输入。
+#
+# 当前条目来自 tools/rime_bench.py 的合成噪声用例(字母颠倒/相邻键/多按一键),不是你的个人习惯;
+# 个人习惯请加到 <用户目录>/typeinput_habits.tsv(同格式,不进仓库)。
+zhognguo	中国
+gognzuo	工作
+xiexei	谢谢
+jintain	今天
+nihap	你好
+diannap	电脑
+shurtufa	输入法
