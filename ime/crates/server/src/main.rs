@@ -228,6 +228,7 @@ fn main() {
     let cfg = load_config();
     log::init(&cfg.log_dir);
     log::log(&format!("启动 sid={sid} schema={} user_dir={}", cfg.schema, cfg.user_dir.display()));
+    log::log(&format!("候选窗 字体={} 字号={} 主题={:?}", cfg.cand.font, cfg.cand.size, cfg.cand.theme));
 
     let core: SharedCore = {
         let mut c = core::Core::new(&cfg.schema);
@@ -240,7 +241,7 @@ fn main() {
         c.set_state_path(cfg.state_path.clone());
         Arc::new(Mutex::new(c))
     };
-    let ui = ui::spawn();
+    let ui = ui::spawn(cfg.cand.clone());
     let trig = Arc::new(corrector::Trigger::new());
     shutdown::install(core.clone());
     {

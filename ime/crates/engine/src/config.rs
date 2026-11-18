@@ -24,6 +24,33 @@ pub enum PunctMode {
     Chinese,
 }
 
+/// 候选窗主题(配置项 `cand_theme`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CandTheme {
+    /// 跟着系统的"应用模式"走(`HKCU\...\Themes\Personalize` 的 `AppsUseLightTheme`),
+    /// 每次显示候选窗时现读——用户在 Windows 设置里切深浅色,下一次按键就跟上。
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+/// 候选窗外观(配置项 `cand_font` / `cand_size` / `cand_theme`)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandStyle {
+    /// 字体族名(Windows 的字体名,例如 `Microsoft YaHei UI`)。找不到时 GDI 会退到默认字体,不会失败。
+    pub font: String,
+    /// 字号,按 96 DPI 计的逻辑像素;实际绘制时按显示器 DPI 放大。
+    pub size: i32,
+    pub theme: CandTheme,
+}
+
+impl Default for CandStyle {
+    fn default() -> Self {
+        CandStyle { font: "Microsoft YaHei UI".into(), size: 18, theme: CandTheme::Auto }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// Rime 共享数据目录(只读):方案、词库、预编译结果。
@@ -36,6 +63,8 @@ pub struct Config {
     pub punct: PunctMode,
     /// 输入状态(中/英、简/繁)的持久化文件。
     pub state_path: PathBuf,
+    /// 候选窗外观。
+    pub cand: CandStyle,
     /// 日志目录。
     pub log_dir: PathBuf,
 }
@@ -67,6 +96,18 @@ fn parse_punct(v: &str) -> PunctMode {
         _ => PunctMode::Auto,
     }
 }
+
+/// `cand_theme`:`auto|light|dark`。
+fn parse_theme(v: &str) -> CandTheme {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "light" | "day" => CandTheme::Light,
+        "dark" | "night" => CandTheme::Dark,
+        _ => CandTheme::Auto,
+    }
+}
+
+/// 候选窗字号的合理范围:小于 10 看不清,大于 40 一行放不下几个候选。
+const CAND_SIZE_RANGE: std::ops::RangeInclusive<i32> = 10..=40;
 
 /// 展开 `%NAME%`;`lookup` 返回 None 的名字原样保留(便于在日志里看出没展开)。
 pub fn expand_vars(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
@@ -107,6 +148,7 @@ impl Config {
             schema: "luna_pinyin_simp".into(),
             punct: PunctMode::Auto,
             state_path: e(r"%APPDATA%\TypeInput\state.txt"),
+            cand: CandStyle::default(),
             log_dir: e(r"%LOCALAPPDATA%\TypeInput\log"),
         }
     }
@@ -124,6 +166,18 @@ impl Config {
                 "literal_punct" => self.punct = if is_truthy(v) { PunctMode::Ascii } else { PunctMode::Chinese },
                 "log_dir" => self.log_dir = p(),
                 "state_file" => self.state_path = p(),
+                "cand_font" => {
+                    // 空值忽略,别把字体名清空(那会让 GDI 落到很丑的系统字体)
+                    if !v.trim().is_empty() {
+                        self.cand.font = v.trim().to_string();
+                    }
+                }
+                "cand_size" => {
+                    if let Ok(n) = v.trim().parse::<i32>() {
+                        self.cand.size = n.clamp(*CAND_SIZE_RANGE.start(), *CAND_SIZE_RANGE.end());
+                    }
+                }
+                "cand_theme" => self.cand.theme = parse_theme(v),
                 _ => unknown.push(k.clone()),
             }
         }
@@ -283,5 +337,30 @@ mod tests {
         // 旧的键也认
         let (c, _) = Config::defaults(&lk).apply(&parse_kv("literal_punct = 0"), &lk);
         assert_eq!(c.punct, PunctMode::Chinese);
+    }
+
+    #[test]
+    fn candidate_style() {
+        let d = Config::defaults(&lk);
+        assert_eq!(d.cand, CandStyle::default(), "默认外观不改用户熟悉的样子");
+        assert_eq!(d.cand.theme, CandTheme::Auto, "默认跟系统深浅色走");
+        let kv = parse_kv("cand_font = SimSun\ncand_size = 24\ncand_theme = dark");
+        let (c, unknown) = Config::defaults(&lk).apply(&kv, &lk);
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert_eq!(c.cand.font, "SimSun");
+        assert_eq!(c.cand.size, 24);
+        assert_eq!(c.cand.theme, CandTheme::Dark);
+        for (v, want) in [("auto", CandTheme::Auto), ("light", CandTheme::Light), ("dark", CandTheme::Dark), ("DARK", CandTheme::Dark), ("乱写", CandTheme::Auto)] {
+            let (c, _) = Config::defaults(&lk).apply(&parse_kv(&format!("cand_theme = {v}")), &lk);
+            assert_eq!(c.cand.theme, want, "{v}");
+        }
+        // 字号越界要被夹住(手改配置写错不该让候选窗变得没法用),字体空值忽略
+        let (c, _) = Config::defaults(&lk).apply(&parse_kv("cand_size = 999\ncand_font =   "), &lk);
+        assert_eq!(c.cand.size, 40);
+        assert_eq!(c.cand.font, CandStyle::default().font);
+        let (c, _) = Config::defaults(&lk).apply(&parse_kv("cand_size = 1"), &lk);
+        assert_eq!(c.cand.size, 10);
+        let (c, _) = Config::defaults(&lk).apply(&parse_kv("cand_size = 不是数字"), &lk);
+        assert_eq!(c.cand.size, CandStyle::default().size, "写错就保持默认,不炸");
     }
 }

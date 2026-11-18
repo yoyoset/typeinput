@@ -69,15 +69,16 @@
   UILess 应用(游戏)里由游戏的字体决定,我们管不了。
 - **完成标准**:普通应用里候选窗能显示彩色 emoji;游戏里至少不乱码、不崩。
 
-### 5. 候选窗打磨
-- 鼠标点选、翻页键(`-` `=`、方向键)显示、候选注释、DPI(见 p1-frontend.md 已知限制 2)、
-  DirectWrite 重绘(清晰度、emoji、阴影圆角)、字体和主题配置。
+### 5. 候选窗打磨 — **点选 + 字体/字号/主题/DPI 已做**
+- **已做**:鼠标点选(合成数字键走原路径)、圆角细边框、超长候选截断、`cand_font`/`cand_size`/`cand_theme`(默认跟随系统深浅色)、
+  光标位置的 DPI 换算(logical→physical,修正缩放屏上候选窗偏位)。
+- 仍未做:翻页键显示、候选注释排版、鼠标悬停高亮/滚轮翻页、阴影与皮肤、DirectWrite 重绘(清晰度、彩色 emoji)。
 - 按应用的"候选窗策略"(兼容表):强制自绘、强制交给应用、禁用。
 
 ### 6. 配置与设置 — **配置 + 托盘菜单**
-- `%APPDATA%\TypeInput\config.txt`:`schema`、`rime_user_dir`、`rime_shared_dir`、`log_dir`、`punct`、`state_file`。
+- `%APPDATA%\TypeInput\config.txt`:`schema`、`rime_user_dir`、`rime_shared_dir`、`log_dir`、`punct`、`state_file`、`cand_font`/`cand_size`/`cand_theme`。
 - 托盘右键:中/英、简/繁、同步词库、打开配置目录。
-- 仍未做:应用兼容表(按进程名)、热重载、完整设置界面。
+- 仍未做:应用兼容表(按进程名)、热重载(现在改配置要重启 server)、完整设置界面。
 
 ## 兼容性测试矩阵(并行推进)
 

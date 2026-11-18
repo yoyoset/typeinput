@@ -727,7 +727,11 @@ impl Tip_Impl {
                 // 位置:优先预编辑范围的外接矩形;取不到时退回线程的插入符矩形
                 let rc = rect.or_else(caret_rect_fallback);
                 let msg = match rc {
-                    Some(r) => Request::Pos { session: 0, visible: pb_show, x: r.left, y: r.top, h: (r.bottom - r.top).max(0) },
+                    // 统一换成物理像素再给 server(它按 DPI 画窗口,不认逻辑坐标)
+                    Some(r) => {
+                        let p = to_physical(r);
+                        Request::Pos { session: 0, visible: pb_show, x: p.left, y: p.top, h: (p.bottom - p.top).max(0) }
+                    }
                     None => Request::Pos { session: 0, visible: false, x: 0, y: 0, h: 0 },
                 };
                 let mut st = lock(&self.st.0);
@@ -758,6 +762,24 @@ impl Tip_Impl {
         let mut st = lock(&self.st.0);
         st.link.call_for_key(|s| Request::Key { session: s, vk, ch, mods }, KEY_TIMEOUT)
     }
+}
+
+/// 把应用坐标系里的屏幕矩形换成物理像素。
+///
+/// 为什么需要:候选窗在 server 进程里画,server 是 per-monitor DPI aware,只认物理像素;
+/// 而 TSF 给的文本外接矩形、`GUITHREADINFO.rcCaret` 都在**应用自己的** DPI 感知坐标系里。
+/// DPI 不感知的应用在 150% 缩放的屏幕上给的是 96 DPI 逻辑坐标,直接当物理像素用,候选窗会偏到 2/3 处。
+/// `LogicalToPhysicalPointForPerMonitorDPI` 会按调用方(app)的感知模式换算,正好是这件事。
+fn to_physical(r: RECT) -> RECT {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::HiDpi::LogicalToPhysicalPointForPerMonitorDPI;
+    let mut a = POINT { x: r.left, y: r.top };
+    let mut b = POINT { x: r.right, y: r.bottom };
+    unsafe {
+        let _ = LogicalToPhysicalPointForPerMonitorDPI(None, &mut a);
+        let _ = LogicalToPhysicalPointForPerMonitorDPI(None, &mut b);
+    }
+    RECT { left: a.x, top: a.y, right: b.x, bottom: b.y }
 }
 
 /// 应用没给出文本范围外接矩形时的退路:前台线程的插入符。
