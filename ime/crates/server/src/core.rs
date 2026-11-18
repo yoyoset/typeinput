@@ -164,6 +164,45 @@ impl<E: Engine> Core<E> {
         self.punct = mode;
     }
 
+    /// 热加载设置窗口允许在线修改的项。用户目录/共享目录不在此接口里(换它们需要重新初始化 librime)。
+    pub fn update_settings(&mut self, schema: &str, punct: PunctMode) -> bool {
+        let old_schema = self.schema.clone();
+        if schema != old_schema {
+            let mut sids: Vec<usize> = self.sessions.values().filter_map(|s| s.engine_sid).collect();
+            sids.extend(self.spare);
+            sids.extend(self.probe);
+            sids.sort_unstable();
+            sids.dedup();
+            if let Some(engine) = self.engine.as_mut() {
+                let mut changed = Vec::new();
+                for sid in sids {
+                    engine.clear(sid);
+                    if !engine.select_schema(sid, schema) {
+                        for old_sid in changed {
+                            engine.select_schema(old_sid, &old_schema);
+                        }
+                        return false;
+                    }
+                    changed.push(sid);
+                }
+            }
+            self.schema = schema.to_string();
+            self.shown_by = None;
+            for sess in self.sessions.values_mut() {
+                sess.last_ui = None;
+                sess.pos = None;
+                sess.corr.clear();
+                sess.gen += 1;
+            }
+            let session_sids: Vec<usize> = self.sessions.values().filter_map(|s| s.engine_sid).collect();
+            for sid in session_sids {
+                self.apply_status(sid);
+            }
+        }
+        self.punct = punct;
+        true
+    }
+
     /// 启动时恢复上次的中/英、简/繁(见 `state.rs`)。
     pub fn set_status(&mut self, st: Status) {
         self.status = st;
@@ -489,7 +528,8 @@ impl<E: Engine> Core<E> {
                     return (Response::Key { eat: false, commit: None, ui: None }, None);
                 };
                 if self.engine_sid(session).is_none() {
-                    return (Response::Key { eat: false, commit: None, ui: None }, None);
+                    // 明确告知 tip:这个键尚未交给引擎,可以在有限期限内安全重试,避免 server 刚启动时漏掉首键。
+                    return (Response::NotReady, None);
                 }
                 let sid = self.sessions[&session].engine_sid.expect("会话建立时已创建引擎会话");
                 if release {
@@ -685,6 +725,13 @@ impl<E: Engine> Core<E> {
                 // 真正的同步在 serve 那边丢给后台线程做(可能几秒,不能卡打字)。这里只应答"收到"。
                 (Response::Ok, None)
             }
+            Request::ReloadSettings { session } => {
+                if self.sessions.contains_key(&session) {
+                    (Response::Ok, None)
+                } else {
+                    (Response::NoSession, None)
+                }
+            }
             Request::Poll { session } => match self.sessions.get(&session) {
                 Some(s) => (Response::Key { eat: false, commit: None, ui: Self::full_ui(s) }, None),
                 None => (Response::NoSession, None),
@@ -817,14 +864,28 @@ mod tests {
     }
 
     #[test]
-    fn engine_not_ready_passes_keys_through() {
+    fn engine_not_ready_marks_key_retryable() {
         let mut c: Core<Mock> = Core::new("s");
         let s = hello(&mut c);
-        assert_eq!(key(&mut c, s, 'a').0, Response::Key { eat: false, commit: None, ui: None });
+        assert_eq!(key(&mut c, s, 'a').0, Response::NotReady);
         c.set_engine(Mock::default());
-        // 引擎晚于连接就绪后,同一个会话可以直接用
+        // 同一个首键重试后进入引擎;不会先漏到应用再由下一键开始组词。
         let (r, _) = key(&mut c, s, 'a');
         assert!(matches!(r, Response::Key { eat: true, ui: Some(_), .. }), "{r:?}");
+        assert_eq!(c.engine.as_mut().unwrap().raw_input(c.sessions[&s].engine_sid.unwrap()), "a");
+    }
+
+    #[test]
+    fn settings_update_changes_schema_and_punctuation_for_existing_sessions() {
+        let mut c: Core<Mock> = Core::new("wanxiang");
+        c.set_engine(Mock::default());
+        let s = hello(&mut c);
+        assert!(c.update_settings("luna_pinyin_simp", PunctMode::Ascii));
+        assert_eq!(c.schema, "luna_pinyin_simp");
+        assert_eq!(c.punct, PunctMode::Ascii);
+        assert_eq!(c.engine.as_ref().unwrap().schema.as_deref(), Some("luna_pinyin_simp"));
+        // 已有 session 仍然有效,配置更新后不需要重连。
+        assert!(matches!(key(&mut c, s, 'n').0, Response::Key { eat: true, ui: Some(_), .. }));
     }
 
     #[test]

@@ -76,6 +76,11 @@
   `Activate` 和按键路径在"正在连接"时最多等 60 ms;断线 100 ms 重试;`connect` 用 `WaitNamedPipe`
   等下一个管道实例;只有"管道不存在"才拉起新 server。回归:反复 `tsfhost --wait 0 --keys "nihao "`。
   附带发现:两个 typeinput-server 进程是**两个 Windows 账户**各一个(游戏用别的账户),按用户隔离是设计如此,不是重复启动。
+- **server 重启后的首键和"新连接"不一样**:已经连着旧 server 的 tip,下一键会先在旧管道上读到断开;
+  只做"之后重连"仍会漏掉这一键,表现是先打出一个英文 `y`,后面的 `ao` 才开始组词。另一个竞态是连接线程发现
+  管道不存在、拉起 server 后就退出,旧逻辑把 `connecting=false` 后立即放行首键。现在:缺管道时连接线程保持连接状态并
+  重试;明确的断管/`NoSession` 会重连并重发**一次**当前按键;server 明确回 `NotReady` 时重试尚未处理的键,
+  但对超时不重发(防止 server 已处理、应答晚到导致重复字符)。首键最多等 2 秒,已连上的按键不增加等待。
 - **对照小狼毫(Weasel)的按键路径**:它对**每个** key down/up 都在 UI 线程同步 `Transact` 一次给 server
   (`WeaselClientImpl.cpp`),server 把每个事件都喂给 librime,并在每个事件后 `_UpdateComposition`;
   `OnTestKeyDown/Up` 各用一个 pending 标记,保证一次按键只问一次(`KeyEventSink.cpp`)。我们原先只送命名键的抬起,

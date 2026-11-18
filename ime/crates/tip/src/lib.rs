@@ -396,6 +396,7 @@ fn install_langbar(this: &Tip_Impl, tm: &ITfThreadMgr, handle: langbar::Handle) 
             ods(&format!("请求同步词库: {r:?}"));
         }
         Action::OpenConfig => open_config_dir(),
+        Action::OpenSettings => open_settings(),
     });
     let item = langbar::LangBarButton::create(handle, handler);
     unsafe {
@@ -428,6 +429,24 @@ fn open_config_dir() {
         if r.0 as isize <= 32 {
             ods(&format!("打开配置目录失败(ShellExecute 返回 {})", r.0 as isize));
         }
+    }
+}
+
+/// 打开安装目录里的原生设置窗口。没有安装伴随 exe 时退回打开配置目录。
+fn open_settings() {
+    let Some(dir) = module_dir() else {
+        ods("打开设置失败:取不到 DLL 所在目录");
+        return;
+    };
+    let exe = dir.join("typeinput-settings.exe");
+    if !exe.exists() {
+        ods(&format!("找不到设置窗口: {}", exe.display()));
+        open_config_dir();
+        return;
+    }
+    match std::process::Command::new(&exe).spawn() {
+        Ok(_) => ods("已打开设置窗口"),
+        Err(e) => ods(&format!("打开设置窗口失败: {e}")),
     }
 }
 

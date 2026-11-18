@@ -20,9 +20,9 @@ use crate::{exe_name, module_dir, ods};
 
 /// 连接断开后多久再试。切换输入法/切应用很频繁,1 秒的退避会让切换后的头几个键都放行成原始字母。
 const RECONNECT_EVERY: Duration = Duration::from_millis(100);
-/// 后台连接还在建立时,按键最多等它这么久(见 [`Link::ensure_key`])。切换输入法后马上打字时,
-/// 连接线程通常只需要几毫秒;这点等待比"丢掉第一个字母"划算,又不会像同步连接那样卡住应用。
-const FIRST_KEY_WAIT: Duration = Duration::from_millis(60);
+/// 首键最多等多久:连接可能需要拉起 server,而 Hello 还要创建万象会话(实测 0.5~0.9s)。
+/// 只在正在连接/引擎明确未就绪时等待;平时已连接的按键不受影响。
+const FIRST_KEY_WAIT: Duration = Duration::from_secs(2);
 /// 进程内限频拉起 server(多个线程各有一份 Link,拉起次数要全进程共享)。
 const SPAWN_EVERY: Duration = Duration::from_secs(10);
 static LAST_SPAWN: Mutex<Option<Instant>> = Mutex::new(None);
@@ -101,6 +101,20 @@ impl Link {
         self.next_try = Instant::now() + RECONNECT_EVERY;
     }
 
+    /// 管道已经断开/会话不存在时,当前按键尚未被处理,可以安全重发;超时不在这里,
+    /// 因为 server 可能已处理按键、只是应答晚到,重试会重复输入。
+    fn retry_disconnected_key(&mut self, req: &mut Request, retried: &mut bool) -> bool {
+        if *retried {
+            return false;
+        }
+        *retried = true;
+        if !self.ensure_key() {
+            return false;
+        }
+        set_request_session(req, self.session);
+        true
+    }
+
     /// 连接可用返回 true;否则(必要时)在后台发起连接并返回 false,**绝不阻塞按键线程**。
     pub fn ensure(&mut self) -> bool {
         if self.client.is_some() {
@@ -119,32 +133,42 @@ impl Link {
         self.connecting.store(true, SeqCst);
         let (pending, connecting) = (self.pending.clone(), self.connecting.clone());
         let r = std::thread::Builder::new().name("typeinput-connect".into()).spawn(move || {
-            match ipc::Client::connect(name) {
-                Ok(mut c) => {
-                    let hello = Request::Hello { version: proto::VERSION, pid: std::process::id(), exe: exe_name().to_string() };
-                    // Hello 的应答要等 server 建好引擎会话:引擎就绪后只要零点几毫秒,
-                    // 但 server 刚启动、引擎还在初始化时要等到建好(最多 5 秒)。这里在后台线程,等得起。
-                    match c.call(&hello, Duration::from_secs(5)) {
-                        Ok(Response::HelloAck { session, version }) => {
-                            ods(&format!("已连接 server session={session} 协议 v{version}"));
-                            *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((c, session));
+            // 第一次没管道时会拉起 server。不能立刻把 connecting 清掉:否则当前首键放行,
+            // 下一键才重试连接,正是"先漏一个 y,再出现候选"的竞态。
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut launched = false;
+            loop {
+                match ipc::Client::connect(name) {
+                    Ok(mut c) => {
+                        let hello = Request::Hello { version: proto::VERSION, pid: std::process::id(), exe: exe_name().to_string() };
+                        // Hello 的应答要等 server 建好引擎会话;这里在后台线程,等待不会卡住应用。
+                        match c.call(&hello, Duration::from_secs(5)) {
+                            Ok(Response::HelloAck { session, version }) => {
+                                ods(&format!("已连接 server session={session} 协议 v{version}"));
+                                *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((c, session));
+                            }
+                            other => ods(&format!("Hello 失败: {other:?}")),
                         }
-                        other => ods(&format!("Hello 失败: {other:?}")),
+                        break;
                     }
-                }
-                Err(e) => {
-                    // 只有"管道不存在"才是 server 没起来。管道忙(PIPE_BUSY)已经在 ipc::Client::connect
-                    // 里等过下一个实例了;访问被拒等也不该反复拉起一个新 server。
-                    if e.raw_os_error() == Some(2) {
-                        // ERROR_FILE_NOT_FOUND:限频拉起一次(正常情况由登录自启项启动,这里只是兜底)
-                        let mut g = LAST_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-                        if g.map(|t| t.elapsed() > SPAWN_EVERY).unwrap_or(true) {
-                            *g = Some(Instant::now());
-                            drop(g);
-                            spawn_server();
+                    Err(e) if e.raw_os_error() == Some(2) && Instant::now() < deadline => {
+                        if !launched {
+                            // 只有"管道不存在"才拉起;管道忙已在 Client::connect 内等过,
+                            // 访问被拒等也不该反复拉起 server。
+                            let mut g = LAST_SPAWN.lock().unwrap_or_else(|p| p.into_inner());
+                            if g.map(|t| t.elapsed() > SPAWN_EVERY).unwrap_or(true) {
+                                *g = Some(Instant::now());
+                                drop(g);
+                                spawn_server();
+                            }
+                            launched = true;
                         }
-                    } else {
+                        // server 建管道需要一点时间。保持 connecting=true,让首键等待期间持续重试。
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(e) => {
                         ods(&format!("连接 server 失败: {e}"));
+                        break;
                     }
                 }
             }
@@ -175,6 +199,7 @@ impl Link {
             if self.ensure() {
                 return true;
             }
+            // 连接线程已明确失败(非"server 正在启动"的重试阶段):别让每次按键都白等 2 秒。
             if !self.connecting.load(SeqCst) {
                 break;
             }
@@ -197,32 +222,105 @@ impl Link {
         if !ready {
             return None;
         }
-        let req = make(self.session);
-        match self.client.as_mut()?.call(&req, timeout) {
-            Ok(Response::Unknown(t)) => {
-                ods(&format!("server 不认识请求类型 {t}(版本不一致?)"));
-                None
-            }
-            Ok(Response::NoSession) => {
-                // server 那边这个会话已经不存在(重启过/被清理)。必须重连换新会话,
-                // 否则之后每个键都会拿不到应答、静默放行(用户看到的是"输入法突然不工作")。
-                ods("server 说会话已失效,断开重连");
-                self.drop_conn("会话已失效");
-                None
-            }
-            Ok(Response::Err(msg)) => {
-                // 老版 server 没有 NoSession,只会回 Err("未知会话"):按同一件事处理。
-                ods(&format!("server 报错: {msg}"));
-                if msg.contains("未知会话") {
-                    self.drop_conn("会话已失效(老协议)");
+        let mut req = make(self.session);
+        let retry_deadline = wait_connect.then(|| Instant::now() + FIRST_KEY_WAIT);
+        let mut retried_disconnect = false;
+        loop {
+            let response = self.client.as_mut()?.call(&req, timeout);
+            if matches!(response, Ok(Response::NotReady)) {
+                if retry_deadline.is_some_and(|d| Instant::now() < d) {
+                    // server 明确说这个键还没交给引擎,可以安全重试同一个按键(不是重复处理)。
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
                 }
-                None
+                ods("server 引擎 2 秒内未就绪,首键放行");
+                return None;
             }
-            Ok(r) => Some(r),
-            Err(e) => {
-                self.drop_conn(&e.to_string());
-                None
+            return match response {
+                Ok(Response::Unknown(t)) => {
+                    ods(&format!("server 不认识请求类型 {t}(版本不一致?)"));
+                    None
+                }
+                Ok(Response::NoSession) => {
+                    // server 那边这个会话已经不存在(重启过/被清理)。必须重连换新会话,
+                    // 否则之后每个键都会拿不到应答、静默放行(用户看到的是"输入法突然不工作")。
+                    ods("server 说会话已失效,断开重连");
+                    self.drop_conn("会话已失效");
+                    if wait_connect && self.retry_disconnected_key(&mut req, &mut retried_disconnect) {
+                        continue;
+                    }
+                    None
+                }
+                Ok(Response::Err(msg)) => {
+                    // 老版 server 没有 NoSession,只会回 Err("未知会话"):按同一件事处理。
+                    ods(&format!("server 报错: {msg}"));
+                    if msg.contains("未知会话") {
+                        self.drop_conn("会话已失效(老协议)");
+                    }
+                    None
+                }
+                Ok(r) => Some(r),
+                Err(e) => {
+                    let retryable = wait_connect && is_disconnected(&e);
+                    self.drop_conn(&e.to_string());
+                    if retryable && self.retry_disconnected_key(&mut req, &mut retried_disconnect) {
+                        continue;
+                    }
+                    None
+                }
             }
         }
+    }
+}
+
+fn set_request_session(req: &mut Request, session: u32) {
+    match req {
+        Request::Hello { .. } => {}
+        Request::Key { session: s, .. }
+        | Request::Focus { session: s, .. }
+        | Request::Clear { session: s }
+        | Request::Select { session: s, .. }
+        | Request::Pos { session: s, .. }
+        | Request::Bye { session: s }
+        | Request::Poll { session: s }
+        | Request::GetStatus { session: s }
+        | Request::Toggle { session: s, .. }
+        | Request::Sync { session: s }
+        | Request::ReloadSettings { session: s } => *s = session,
+    }
+}
+
+fn is_disconnected(e: &std::io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::NotFound
+    ) {
+        return true;
+    }
+    // Windows: ERROR_BROKEN_PIPE=109, ERROR_NO_DATA=232, ERROR_PIPE_NOT_CONNECTED=233.
+    matches!(e.raw_os_error(), Some(109 | 232 | 233))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_retargets_the_unprocessed_key_to_new_session() {
+        let mut req = Request::Key { session: 3, vk: 0x59, ch: 'y' as u32, mods: 0 };
+        set_request_session(&mut req, 19);
+        assert_eq!(req, Request::Key { session: 19, vk: 0x59, ch: 'y' as u32, mods: 0 });
+    }
+
+    #[test]
+    fn retry_only_definite_disconnects_not_timeouts() {
+        assert!(is_disconnected(&std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
+        assert!(is_disconnected(&std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
+        assert!(!is_disconnected(&std::io::Error::from(std::io::ErrorKind::TimedOut)));
     }
 }

@@ -23,6 +23,7 @@ Start-Sleep -Milliseconds 500
 
 Copy-Item (Join-Path $src 'typeinput_tip.dll') (Join-Path $dst $Name) -Force
 Copy-Item (Join-Path $src 'typeinput-server.exe') (Join-Path $dst 'typeinput-server.exe') -Force
+Copy-Item (Join-Path $src 'typeinput-settings.exe') (Join-Path $dst 'typeinput-settings.exe') -Force
 Copy-Item (Join-Path $src 'tsfctl.exe') (Join-Path $dst 'tsfctl.exe') -Force
 & (Join-Path $dst 'tsfctl.exe') install (Join-Path $dst $Name) --machine --tip=main
 if ($LASTEXITCODE -ne 0) { throw "tsfctl install 失败,退出码 $LASTEXITCODE" }

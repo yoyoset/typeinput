@@ -65,6 +65,7 @@ fn type_nihao_through_real_server() {
         match ipc::call(&mut pipe, &key(session, 'n')).unwrap() {
             Response::Key { eat: true, .. } => break,
             Response::Key { eat: false, .. } => passed_through += 1,
+            Response::NotReady => std::thread::sleep(Duration::from_millis(20)),
             r => panic!("{r:?}"),
         }
         assert!(t1.elapsed() < Duration::from_secs(90), "引擎 90s 内没就绪");

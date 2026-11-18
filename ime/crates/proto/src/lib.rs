@@ -47,6 +47,8 @@ pub enum Request {
     /// 并合并那里已有的其它安装(跨账户同步靠把 sync 目录指向同一处)。
     /// 应答立刻返回 `Ok`,真正的同步在后台线程做(一次可能几秒,不能卡打字)。
     Sync { session: u32 },
+    /// 设置界面保存配置后,让 server 热加载当前可在线修改的选项。
+    ReloadSettings { session: u32 },
 }
 
 pub const TOGGLE_ASCII: u8 = 1;
@@ -91,6 +93,8 @@ pub enum Response {
     /// 这个会话在 server 端不存在了(比如 server 重启过、会话被清理)。tip 收到后应断开重连。
     /// 新增消息类型:老 tip 不认识会当成 `Unknown`,无害。
     NoSession,
+    /// server 已连接,但 Rime 引擎/会话还没就绪。按键没有被消费,tip 可以安全重试同一个键。
+    NotReady,
 }
 
 // ---------- 编码 ----------
@@ -209,6 +213,10 @@ pub fn encode_request(r: &Request) -> Vec<u8> {
             w.u8(11);
             w.u32(*session);
         }
+        Request::ReloadSettings { session } => {
+            w.u8(12);
+            w.u32(*session);
+        }
     }
     w.0
 }
@@ -231,6 +239,7 @@ pub fn decode_request(buf: &[u8]) -> Result<Request, Result<u8, DecodeError>> {
             9 => Request::GetStatus { session: r.u32()? },
             10 => Request::Toggle { session: r.u32()?, what: r.u8()? },
             11 => Request::Sync { session: r.u32()? },
+            12 => Request::ReloadSettings { session: r.u32()? },
             _ => return Ok(None),
         }))
     })();
@@ -309,6 +318,7 @@ pub fn encode_response(r: &Response) -> Vec<u8> {
             w.bool(s.traditional);
         }
         Response::NoSession => w.u8(7),
+        Response::NotReady => w.u8(8),
     }
     w.0
 }
@@ -328,6 +338,7 @@ pub fn decode_response(buf: &[u8]) -> D<Response> {
         5 => Response::Unknown(r.u8()?),
         6 => Response::Status(Status { ascii: r.bool()?, traditional: r.bool()? }),
         7 => Response::NoSession,
+        8 => Response::NotReady,
         // 对端比我们新、回了我们不认识的类型:当作 Unknown 而不是协议错误
         t => Response::Unknown(t),
     })
@@ -378,6 +389,7 @@ mod tests {
         rt_req(Request::GetStatus { session: 5 });
         rt_req(Request::Toggle { session: 6, what: TOGGLE_TRADITIONAL });
         rt_req(Request::Sync { session: 7 });
+        rt_req(Request::ReloadSettings { session: 8 });
     }
 
     #[test]
@@ -403,6 +415,7 @@ mod tests {
             Response::Status(Status { ascii: true, traditional: false }),
             Response::Status(Status { ascii: false, traditional: true }),
             Response::NoSession,
+            Response::NotReady,
         ] {
             assert_eq!(decode_response(&encode_response(&r)), Ok(r));
         }

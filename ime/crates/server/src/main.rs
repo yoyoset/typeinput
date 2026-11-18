@@ -150,12 +150,23 @@ fn serve(mut pipe: std::fs::File, core: SharedCore, ui: ui::UiHandle, trig: Arc<
             Ok(req) => {
                 let is_hello = matches!(req, Request::Hello { .. });
                 let is_sync = matches!(req, Request::Sync { .. });
+                let is_reload = matches!(req, Request::ReloadSettings { .. });
                 // 会改变输入状态、或者需要尽快拿到引擎的请求:先让纠错线程放弃手上的活,再去拿引擎锁
                 if matches!(req, Request::Key { .. } | Request::Select { .. } | Request::Clear { .. } | Request::Focus { .. } | Request::Bye { .. } | Request::Hello { .. } | Request::GetStatus { .. }) {
                     corrector::KEY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 let session_of_key = if let Request::Key { session, .. } = &req { Some(*session) } else { None };
-                let (r, c) = core.lock().unwrap_or_else(|p| p.into_inner()).handle(req);
+                let (mut r, c) = core.lock().unwrap_or_else(|p| p.into_inner()).handle(req);
+                if is_reload && r == Response::Ok {
+                    let cfg = load_config();
+                    if core.lock().unwrap_or_else(|p| p.into_inner()).update_settings(&cfg.schema, cfg.punct) {
+                        ui.send(core::UiCmd::Hide);
+                        ui.set_style(cfg.cand);
+                        log::log("设置已热加载");
+                    } else {
+                        r = Response::Err(format!("无法切换到方案 {}", cfg.schema));
+                    }
+                }
                 if is_sync {
                     // 同步要合并 LevelDB、可能几秒:丢到后台,绝不占按键线程。同一时间只允许一个。
                     if !SYNCING.swap(true, std::sync::atomic::Ordering::SeqCst) {

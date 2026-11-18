@@ -45,6 +45,16 @@ pub struct UiHandle {
 }
 
 impl UiHandle {
+    pub fn set_style(&self, style: CandStyle) {
+        *STYLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(style);
+        let h = self.hwnd.load(Ordering::SeqCst);
+        if h != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     pub fn send(&self, cmd: UiCmd) {
         {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -150,11 +160,10 @@ struct Metrics {
 thread_local! {
     /// 按 DPI 缓存字体。候选窗每次更新(每个键)都会走 apply/paint,而 CreateFontW/DeleteObject
     /// 一次是几十到几百微秒——原来每次画都建两个字体,属于白花的钱。这个线程只服务一个窗口,缓存到线程里最简单。
-    static METRICS: std::cell::RefCell<Option<(u32, Metrics)>> = const { std::cell::RefCell::new(None) };
+    static METRICS: std::cell::RefCell<Option<(u32, String, i32, Metrics)>> = const { std::cell::RefCell::new(None) };
 }
 
-unsafe fn make_metrics(hwnd: HWND, hdc: HDC) -> Metrics {
-    let st = style();
+unsafe fn make_metrics(hwnd: HWND, hdc: HDC, st: &CandStyle) -> Metrics {
     let dpi = GetDpiForWindow(hwnd).max(96) as i32;
     let mk = |px: i32| {
         let name: Vec<u16> = st.font.encode_utf16().chain(std::iter::once(0)).collect();
@@ -188,16 +197,18 @@ unsafe fn make_metrics(hwnd: HWND, hdc: HDC) -> Metrics {
 /// 用当前 DPI 的缓存字体执行 `f`;DPI 变了(拖到另一块屏)才重建,旧字体释放。
 unsafe fn with_metrics<R>(hwnd: HWND, hdc: HDC, f: impl FnOnce(&Metrics) -> R) -> R {
     let dpi = GetDpiForWindow(hwnd).max(96);
+    let st = style();
     METRICS.with(|cell| {
         let mut g = cell.borrow_mut();
-        if g.as_ref().map(|(d, _)| *d != dpi).unwrap_or(true) {
-            if let Some((_, old)) = g.take() {
+        let changed = g.as_ref().map(|(d, font, size, _)| *d != dpi || font != &st.font || *size != st.size).unwrap_or(true);
+        if changed {
+            if let Some((_, _, _, old)) = g.take() {
                 let _ = DeleteObject(old.font.into());
                 let _ = DeleteObject(old.small.into());
             }
-            *g = Some((dpi, make_metrics(hwnd, hdc)));
+            *g = Some((dpi, st.font.clone(), st.size, make_metrics(hwnd, hdc, &st)));
         }
-        f(&g.as_ref().unwrap().1)
+        f(&g.as_ref().unwrap().3)
     })
 }
 

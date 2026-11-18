@@ -99,6 +99,7 @@ fn candidate_window_shows_at_caret_and_hides_after_commit() {
         match ipc::call(&mut pipe, &key(session, 'n')).unwrap() {
             Response::Key { eat: true, .. } => break,
             Response::Key { eat: false, .. } => {}
+            Response::NotReady => std::thread::sleep(Duration::from_millis(20)),
             r => panic!("{r:?}"),
         }
         assert!(t1.elapsed() < Duration::from_secs(90), "引擎 90s 内没就绪");
