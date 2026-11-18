@@ -20,6 +20,10 @@ use crate::CLSID_TIP;
 pub enum Action {
     SetAscii(bool),
     SetTraditional(bool),
+    /// 同步用户词库(server 后台做)。
+    Sync,
+    /// 打开 `%APPDATA%\TypeInput`(config.txt / state.txt 所在目录)。
+    OpenConfig,
 }
 
 pub type Handler = Arc<dyn Fn(Action) + Send + Sync>;
@@ -33,6 +37,8 @@ const MENU_CN: u32 = 1;
 const MENU_EN: u32 = 2;
 const MENU_SIMP: u32 = 3;
 const MENU_TRAD: u32 = 4;
+const MENU_SYNC: u32 = 5;
+const MENU_CONFIG: u32 = 6;
 
 /// 状态 → 图标上的字。纯函数。
 pub fn glyph(s: Status) -> &'static str {
@@ -55,6 +61,8 @@ pub fn action_for_menu(id: u32) -> Option<Action> {
         MENU_EN => Some(Action::SetAscii(true)),
         MENU_SIMP => Some(Action::SetTraditional(false)),
         MENU_TRAD => Some(Action::SetTraditional(true)),
+        MENU_SYNC => Some(Action::Sync),
+        MENU_CONFIG => Some(Action::OpenConfig),
         _ => None,
     }
 }
@@ -174,12 +182,15 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
             let Some(menu) = pmenu.as_ref() else { return Ok(()) };
             let s = self.h.status();
             let checked = |b: bool| if b { TF_LBMENUF_CHECKED } else { 0 };
-            let items: [(u32, &str, u32); 5] = [
+            let items: [(u32, &str, u32); 8] = [
                 (MENU_CN, "中文", checked(!s.ascii)),
                 (MENU_EN, "英文", checked(s.ascii)),
                 (0, "", TF_LBMENUF_SEPARATOR),
                 (MENU_SIMP, "简体", checked(!s.traditional)),
                 (MENU_TRAD, "繁体", checked(s.traditional)),
+                (0, "", TF_LBMENUF_SEPARATOR),
+                (MENU_SYNC, "同步词库", 0),
+                (MENU_CONFIG, "打开配置目录", 0),
             ];
             for (id, text, flags) in items {
                 let w: Vec<u16> = text.encode_utf16().collect();
@@ -330,6 +341,8 @@ mod tests {
         assert_eq!(action_for_menu(MENU_EN), Some(Action::SetAscii(true)));
         assert_eq!(action_for_menu(MENU_SIMP), Some(Action::SetTraditional(false)));
         assert_eq!(action_for_menu(MENU_TRAD), Some(Action::SetTraditional(true)));
+        assert_eq!(action_for_menu(MENU_SYNC), Some(Action::Sync));
+        assert_eq!(action_for_menu(MENU_CONFIG), Some(Action::OpenConfig));
         assert_eq!(action_for_menu(0), None);
         assert_eq!(action_for_menu(99), None);
     }

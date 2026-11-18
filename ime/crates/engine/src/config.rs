@@ -34,6 +34,8 @@ pub struct Config {
     pub schema: String,
     /// 标点策略,见 [`PunctMode`]。
     pub punct: PunctMode,
+    /// 输入状态(中/英、简/繁)的持久化文件。
+    pub state_path: PathBuf,
     /// 日志目录。
     pub log_dir: PathBuf,
 }
@@ -104,6 +106,7 @@ impl Config {
             user_dir: e(r"%APPDATA%\TypeInput\rime"),
             schema: "luna_pinyin_simp".into(),
             punct: PunctMode::Auto,
+            state_path: e(r"%APPDATA%\TypeInput\state.txt"),
             log_dir: e(r"%LOCALAPPDATA%\TypeInput\log"),
         }
     }
@@ -120,6 +123,7 @@ impl Config {
                 "punct" => self.punct = parse_punct(v),
                 "literal_punct" => self.punct = if is_truthy(v) { PunctMode::Ascii } else { PunctMode::Chinese },
                 "log_dir" => self.log_dir = p(),
+                "state_file" => self.state_path = p(),
                 _ => unknown.push(k.clone()),
             }
         }
@@ -262,6 +266,9 @@ mod tests {
         assert_eq!(c.schema, "wanxiang");
         assert_eq!(c.user_dir, PathBuf::from(r"C:\Users\u\AppData\Local\rime"));
         assert_eq!(unknown, vec!["typo_key".to_string()]);
+        // 输入状态文件可以改位置(测试/便携用)
+        let (c, _) = Config::defaults(&lk).apply(&parse_kv("state_file = D:\\ti\\state.txt"), &lk);
+        assert_eq!(c.state_path, PathBuf::from(r"D:\ti\state.txt"));
     }
 
     #[test]

@@ -108,6 +108,8 @@ type FnVersion = unsafe extern "C" fn() -> *const c_char;
 type FnGetInput = unsafe extern "C" fn(usize) -> *const c_char;
 type FnGetOption = unsafe extern "C" fn(usize, *const c_char) -> c_int;
 type FnSetOption = unsafe extern "C" fn(usize, *const c_char, c_int);
+/// Bool sync_user_data(void):全局同步,不带 session(librime 1.13.1 的真实签名)。
+type FnSync = unsafe extern "C" fn() -> c_int;
 
 pub struct RimeEngine {
     // 保持 traits 里 CString 存活:librime 可能在 initialize 之后继续引用这些指针
@@ -127,6 +129,8 @@ pub struct RimeEngine {
     f_get_input: FnGetInput,
     f_get_option: FnGetOption,
     f_set_option: FnSetOption,
+    f_sync: FnSync,
+    f_join: FnVoid,
     pub version: String,
 }
 
@@ -226,8 +230,11 @@ impl RimeEngine {
             });
             t.data_size = (std::mem::size_of::<RimeTraits>() - std::mem::size_of::<c_int>()) as c_int;
             f_setup(&mut *t);
+            // deployer 模块(levers)必须**始终**加载:它注册了部署任务(user_dict_sync / backup_config_files…),
+            // 而 `RimeSyncUserData` 依赖这些任务。只在"需要部署"时加载的话,托盘里的"同步词库"会报
+            // "unknown deployment task: user_dict_sync" 并返回 false(实测)。
+            f_deployer_init(&mut *t);
             if o.deploy {
-                f_deployer_init(&mut *t);
                 f_maint(1);
                 f_join();
             }
@@ -250,6 +257,8 @@ impl RimeEngine {
                 f_get_input: f!("get_input", FnGetInput),
                 f_get_option: f!("get_option", FnGetOption),
                 f_set_option: f!("set_option", FnSetOption),
+                f_sync: f!("sync_user_data", FnSync),
+                f_join,
                 version,
             })
         }
@@ -339,6 +348,16 @@ impl Engine for RimeEngine {
     fn set_option(&mut self, sid: SessionId, name: &str, value: bool) {
         let c = cstr(name);
         unsafe { (self.f_set_option)(sid, c.as_ptr(), value as c_int) }
+    }
+
+    fn sync_user_data(&mut self) -> bool {
+        unsafe {
+            let ok = (self.f_sync)() != 0;
+            // 同步会启动 deployment 维护线程;等它结束再返回,否则调用方以为"同步完成了"其实还在写。
+            // 这里在 server 的后台线程上跑,不占按键路径。
+            (self.f_join)();
+            ok
+        }
     }
 
     fn raw_input(&mut self, sid: SessionId) -> String {

@@ -371,22 +371,31 @@ fn do_activate(this: &Tip_Impl, ptim: Ref<ITfThreadMgr>, tid: u32, flags: u32) -
 fn install_langbar(this: &Tip_Impl, tm: &ITfThreadMgr, handle: langbar::Handle) {
     use langbar::Action;
     let st = this.st.clone();
-    let handler: langbar::Handler = Arc::new(move |a: Action| {
-        let (what, cur) = {
-            let g = lock(&st.0);
-            let cur = g.langbar.status();
-            match a {
-                Action::SetAscii(v) if v != cur.ascii => (proto::TOGGLE_ASCII, cur),
-                Action::SetTraditional(v) if v != cur.traditional => (proto::TOGGLE_TRADITIONAL, cur),
-                _ => return, // 已经是目标状态
+    // 把"菜单选的目标值"变成"需要时才发 Toggle":server 的状态是全局的,已经一致就不打扰它
+    let toggle = {
+        let st = st.clone();
+        move |what: u8, target: bool| {
+            let cur = lock(&st.0).langbar.status();
+            let same = if what == proto::TOGGLE_ASCII { target == cur.ascii } else { target == cur.traditional };
+            if same {
+                return;
             }
-        };
-        let _ = cur;
-        let resp = lock(&st.0).link.call(|sess| Request::Toggle { session: sess, what }, KEY_TIMEOUT);
-        if let Some(Response::Status(s)) = resp {
-            let h = lock(&st.0).langbar.clone();
-            h.set_status(s); // 不持有状态锁:set_status 会回调进 TSF
+            let resp = lock(&st.0).link.call(|sess| Request::Toggle { session: sess, what }, KEY_TIMEOUT);
+            if let Some(Response::Status(s)) = resp {
+                let h = lock(&st.0).langbar.clone();
+                h.set_status(s); // 不持有状态锁:set_status 会回调进 TSF
+            }
         }
+    };
+    let handler: langbar::Handler = Arc::new(move |a: Action| match a {
+        Action::SetAscii(v) => toggle(proto::TOGGLE_ASCII, v),
+        Action::SetTraditional(v) => toggle(proto::TOGGLE_TRADITIONAL, v),
+        Action::Sync => {
+            // server 立刻应答,真正的同步在它的后台线程里做(可能几秒,不卡这里)
+            let r = lock(&st.0).link.call(|sess| Request::Sync { session: sess }, KEY_TIMEOUT);
+            ods(&format!("请求同步词库: {r:?}"));
+        }
+        Action::OpenConfig => open_config_dir(),
     });
     let item = langbar::LangBarButton::create(handle, handler);
     unsafe {
@@ -399,6 +408,25 @@ fn install_langbar(this: &Tip_Impl, tm: &ITfThreadMgr, handle: langbar::Handle) 
                 ods("语言栏按钮已添加");
             }
             Err(e) => ods(&format!("添加语言栏按钮失败 {:#010x}", e.code().0 as u32)),
+        }
+    }
+}
+
+/// 打开 `%APPDATA%\TypeInput`(config.txt / state.txt 所在目录)。失败只记日志。
+fn open_config_dir() {
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        ods("打开配置目录:拿不到 APPDATA");
+        return;
+    };
+    let dir = std::path::PathBuf::from(appdata).join("TypeInput");
+    let _ = std::fs::create_dir_all(&dir);
+    let w: Vec<u16> = dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let r = ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        if r.0 as isize <= 32 {
+            ods(&format!("打开配置目录失败(ShellExecute 返回 {})", r.0 as isize));
         }
     }
 }

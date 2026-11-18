@@ -80,7 +80,25 @@ python -I tools\rime_layer.py "%APPDATA%\TypeInput\rime_wanxiang"
 #      punct = auto             # 标点策略(默认):中文模式用中文标点(。，);Shift 切英文后半角;
 #                               # 中文模式下数字后面的 . , : 也保持半角(IP/小数/时间不用切模式)
 #                               # 可选:ascii(永远半角) / chinese(永远交给引擎)
+#      state_file = %APPDATA%\TypeInput\state.txt   # 中/英、简/繁 的持久化位置(一般不用改)
 ```
+
+**托盘菜单**(任务栏的"中/英"按钮,右键):中文/英文、简体/繁体、**同步词库**、**打开配置目录**。
+中/英与简/繁是**全局**状态:切一次所有窗口都跟着变,重启后保持(写在 `state_file`)。
+
+**词库同步**:菜单里点"同步词库"会把本账户学到的词合并进同步目录,同时读回那里已有的词(后台跑,不卡打字)。
+同步目录就是 Rime 自己的规则:优先用用户目录 `installation.yaml` 里的 `sync_dir`,没写才用 `<rime_user_dir>\sync`。
+所以跨账户互通有两种做法:
+
+```
+# 做法 A(Rime 原生,推荐):各账户的 installation.yaml 写同一个共享目录
+#   sync_dir: '\\nas\RimeSync'          (UNC 或本地/同步盘都行)
+
+# 做法 B:让 sync 目录指向同一处(管理员给每个账户建目录联接)
+mklink /J "%APPDATA%\TypeInput\rime_wanxiang\sync" "D:\TypeInputSync"
+```
+
+然后各账户在托盘里点一次"同步词库"即可互相合并。同步期间按键照常交给应用,结束后自动恢复。
 
 注意:接万象后新建会话要 0.5 秒左右,tip 在后台连接,所以**刚激活输入法的前半秒按键会放行**成原始字母。
 

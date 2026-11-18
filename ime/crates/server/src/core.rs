@@ -78,6 +78,11 @@ pub struct Core<E: Engine> {
     probe: Option<usize>,
     /// 标点策略。
     punct: PunctMode,
+    /// 全局输入状态(中/英、简/繁)。所有会话共用:新会话创建时应用,切换时应用到所有会话。
+    /// 引擎的选项是每会话一份,所以这份才是"用户在托盘上看到的那个状态"。
+    status: Status,
+    /// 状态持久化文件(None = 测试里不落盘)。
+    state_path: Option<std::path::PathBuf>,
 }
 
 /// 一次纠错计算任务:在 `gen` 这个时刻,会话的输入是 `input`,引擎首选是 `top0`。
@@ -102,6 +107,8 @@ fn is_luna(schema: &str) -> bool {
     schema.starts_with("luna")
 }
 
+/// 从引擎会话读回真实状态。Shift 单击、方案里的快捷键(Ctrl+Shift+4 等)会**直接改引擎选项**,
+/// 绕过我们的 Toggle;不回读的话,全局状态(托盘显示)就和实际模式不一致。
 fn read_status<E: Engine>(eng: &mut E, sid: usize, schema: &str) -> Status {
     let ascii = eng.get_option(sid, "ascii_mode");
     let traditional = if is_luna(schema) {
@@ -147,12 +154,78 @@ impl<E: Engine> Core<E> {
             words: None,
             probe: None,
             punct: PunctMode::Auto,
+            status: Status::default(),
+            state_path: None,
         }
     }
 
     /// 标点策略(见 [`PunctMode`])。配置项 `punct`。
     pub fn set_punct(&mut self, mode: PunctMode) {
         self.punct = mode;
+    }
+
+    /// 启动时恢复上次的中/英、简/繁(见 `state.rs`)。
+    pub fn set_status(&mut self, st: Status) {
+        self.status = st;
+    }
+
+    /// 状态变化的落盘位置;None(测试)就不落盘。
+    pub fn set_state_path(&mut self, p: std::path::PathBuf) {
+        self.state_path = Some(p);
+    }
+
+    /// 把全局状态应用到某个引擎会话(引擎选项是每会话一份)。
+    fn apply_status(&mut self, sid: usize) {
+        let st = self.status;
+        if let Some(eng) = self.engine.as_mut() {
+            eng.set_option(sid, "ascii_mode", st.ascii);
+            set_traditional(eng, sid, &self.schema, st.traditional);
+        }
+    }
+
+    /// 处理完一个键后,从引擎回读真实状态(Shift 单击、方案快捷键会直接改引擎选项)。
+    /// 变了就更新全局状态、同步到其它会话并落盘。
+    fn refresh_status_from(&mut self, sid: usize) {
+        let st = {
+            let Some(eng) = self.engine.as_mut() else { return };
+            read_status(eng, sid, &self.schema)
+        };
+        if st == self.status {
+            return;
+        }
+        self.status = st;
+        let others: Vec<usize> = self.sessions.values().filter_map(|s| s.engine_sid).filter(|s| *s != sid).collect();
+        for other in others {
+            self.apply_status(other);
+        }
+        if let Some(p) = self.state_path.clone() {
+            let _ = crate::state::save(&p, st);
+        }
+    }
+
+    /// 同步用户词库。可能耗时数秒,调用方必须放在后台线程。
+    ///
+    /// **`RimeSyncUserData` 会先 `CleanupAllSessions()`**:所有引擎会话(包括备用会话、探测会话)都被销毁。
+    /// 所以同步完必须把我们的 sid 全部作废并重建,否则之后的每个键都会打到一个不存在的会话上,
+    /// 表现为"点了同步词库之后输入法变哑"。
+    pub fn sync_user_data(&mut self) -> bool {
+        let Some(eng) = self.engine.as_mut() else { return false };
+        let ok = eng.sync_user_data();
+        self.spare = None;
+        self.probe = None;
+        self.shown_by = None;
+        for s in self.sessions.values_mut() {
+            s.engine_sid = None;
+            s.last_ui = None;
+            s.pos = None;
+            s.corr.clear();
+            s.gen += 1;
+        }
+        // 重建:新会话创建时会应用当前全局状态(见 engine_sid)
+        self.prepare_sessions();
+        self.make_spare();
+        self.make_probe();
+        ok
     }
 
     pub fn set_engine(&mut self, e: E) {
@@ -287,21 +360,25 @@ impl<E: Engine> Core<E> {
     }
 
     /// 懒创建引擎会话:引擎晚于连接就绪时,第一次需要时再建。
+    /// 新会话建好后立刻应用全局状态(中/英、简/繁),否则新窗口会回到方案默认值。
     fn engine_sid(&mut self, session: u32) -> Option<usize> {
-        let eng = self.engine.as_mut()?;
-        let s = self.sessions.get_mut(&session)?;
-        if s.engine_sid.is_none() {
-            let sid = match self.spare.take() {
+        if let Some(sid) = self.sessions.get(&session).and_then(|s| s.engine_sid) {
+            return Some(sid);
+        }
+        let sid = {
+            let eng = self.engine.as_mut()?;
+            match self.spare.take() {
                 Some(sid) => sid,
                 None => {
                     let sid = eng.create_session()?;
                     eng.select_schema(sid, &self.schema);
                     sid
                 }
-            };
-            s.engine_sid = Some(sid);
-        }
-        s.engine_sid
+            }
+        };
+        self.sessions.get_mut(&session)?.engine_sid = Some(sid);
+        self.apply_status(sid);
+        Some(sid)
     }
 
     /// 键处理后统一生成应答:取 commit 和当前显示状态,并决定候选窗动作。
@@ -428,6 +505,8 @@ impl<E: Engine> Core<E> {
                         s.last_ui = ui.clone();
                         s.last_covered = covered;
                     }
+                    // 抬起可能改了模式(Shift 单击切中英文):回读,让全局状态/托盘跟上
+                    self.refresh_status_from(sid);
                     return (Response::Key { eat, commit, ui }, None);
                 }
                 let composing = !self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").raw_input(sid).is_empty();
@@ -495,6 +574,8 @@ impl<E: Engine> Core<E> {
                         }
                     }
                 }
+                // 方案快捷键(F4 选单、Ctrl+Shift+4 切简繁等)也可能直接改引擎选项:回读一次
+                self.refresh_status_from(sid);
                 (resp, cmd)
             }
             Request::Select { session, index } => {
@@ -555,29 +636,54 @@ impl<E: Engine> Core<E> {
                 (Response::Ok, self.hide(session))
             }
             Request::GetStatus { session } => {
-                let Some(sid) = self.engine_sid(session) else { return (Response::Err("引擎未就绪".into()), None) };
-                let st = read_status(self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)"), sid, &self.schema);
-                (Response::Status(st), None)
+                if !self.sessions.contains_key(&session) {
+                    return (Response::NoSession, None);
+                }
+                // 状态是全局的(所有窗口/所有会话同一份),不依赖引擎是否就绪
+                (Response::Status(self.status), None)
             }
             Request::Toggle { session, what } => {
-                let Some(sid) = self.engine_sid(session) else { return (Response::Err("引擎未就绪".into()), None) };
-                let eng = self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)");
-                // 切换前清掉正在组词的内容:模式一变,残留的预编辑/候选已经没有意义(tip 收到后会取消应用里的 composition)
-                eng.clear(sid);
-                let cur = read_status(eng, sid, &self.schema);
-                match what {
-                    TOGGLE_ASCII => eng.set_option(sid, "ascii_mode", !cur.ascii),
-                    TOGGLE_TRADITIONAL => set_traditional(eng, sid, &self.schema, !cur.traditional),
-                    _ => {}
+                let cur = self.status;
+                let next = match what {
+                    TOGGLE_ASCII => Status { ascii: !cur.ascii, ..cur },
+                    TOGGLE_TRADITIONAL => Status { traditional: !cur.traditional, ..cur },
+                    _ => cur,
+                };
+                if next == cur {
+                    return (Response::Status(cur), None);
                 }
-                let st = read_status(eng, sid, &self.schema);
+                self.status = next;
+                // 切换前清掉**当前会话**正在组词的内容:模式一变,残留的预编辑/候选没有意义
+                // (tip 收到 Status 后会取消应用里的 composition)
+                if let Some(sid) = self.sessions.get(&session).and_then(|s| s.engine_sid) {
+                    if let Some(eng) = self.engine.as_mut() {
+                        eng.clear(sid);
+                    }
+                }
+                // 应用到**所有**会话:引擎的选项是每会话一份。只改当前那个的话,切到别的窗口又会变回去(用户实测)。
+                let sids: Vec<usize> = self.sessions.values().filter_map(|s| s.engine_sid).collect();
+                for sid in sids {
+                    self.apply_status(sid);
+                }
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.last_ui = None;
                     s.pos = None;
                     s.gen += 1;
                     s.corr.clear();
                 }
-                (Response::Status(st), self.hide(session))
+                if let Some(p) = self.state_path.clone() {
+                    if let Err(e) = crate::state::save(&p, next) {
+                        crate::log::log(&format!("保存输入状态失败: {e}"));
+                    }
+                }
+                (Response::Status(next), self.hide(session))
+            }
+            Request::Sync { session } => {
+                if !self.sessions.contains_key(&session) {
+                    return (Response::NoSession, None);
+                }
+                // 真正的同步在 serve 那边丢给后台线程做(可能几秒,不能卡打字)。这里只应答"收到"。
+                (Response::Ok, None)
             }
             Request::Poll { session } => match self.sessions.get(&session) {
                 Some(s) => (Response::Key { eat: false, commit: None, ui: Self::full_ui(s) }, None),
@@ -614,6 +720,8 @@ mod tests {
         opts: HashMap<(usize, String), bool>,
         /// 引擎实际收到的每个 keysym(验证哪些键"没进引擎")。
         log: Vec<i32>,
+        /// 同步词库被调用的会话。
+        sync_calls: Vec<usize>,
     }
     impl Engine for Mock {
         fn create_session(&mut self) -> Option<usize> {
@@ -690,6 +798,10 @@ mod tests {
         }
         fn set_option(&mut self, sid: usize, name: &str, value: bool) {
             self.opts.insert((sid, name.to_string()), value);
+        }
+        fn sync_user_data(&mut self) -> bool {
+            self.sync_calls.push(0);
+            true
         }
     }
 
@@ -986,10 +1098,83 @@ mod tests {
         let mut c: Core<Mock> = Core::new("luna_pinyin_simp");
         c.set_engine(Mock::default());
         let s = hello(&mut c);
-        // Mock 里 zh_simp 默认 false → 对朙月拼音就是"繁体"状态(真实方案的 reset 是 1,由引擎初始化;这里只测读写)
-        assert!(status_of(&mut c, s).traditional);
+        // 默认是简体(全局状态),引擎里 zh_simp 应当是 true
+        assert!(!status_of(&mut c, s).traditional);
+        let sid = c.sessions[&s].engine_sid.unwrap();
+        assert!(c.engine.as_mut().unwrap().get_option(sid, "zh_simp"));
+        // 切繁体:全局状态变 true,引擎里 zh_simp=false
         let (r, _) = c.handle(Request::Toggle { session: s, what: TOGGLE_TRADITIONAL });
-        assert_eq!(r, Response::Status(Status { ascii: false, traditional: false }));
+        assert_eq!(r, Response::Status(Status { ascii: false, traditional: true }));
+        assert!(!c.engine.as_mut().unwrap().get_option(sid, "zh_simp"));
+    }
+
+    #[test]
+    fn status_is_global_and_applied_to_new_sessions() {
+        let mut c: Core<Mock> = Core::new("wanxiang");
+        c.set_engine(Mock::default());
+        let a = hello(&mut c);
+        let sid_a = c.sessions[&a].engine_sid.expect("Hello 时就建好引擎会话");
+        // 在 a 里切繁体 + 英文:全局状态更新
+        c.handle(Request::Toggle { session: a, what: TOGGLE_TRADITIONAL });
+        c.handle(Request::Toggle { session: a, what: TOGGLE_ASCII });
+        assert_eq!(status_of(&mut c, a), Status { ascii: true, traditional: true });
+        // 另一个窗口(新会话)建引擎会话时继承状态,而不是回到方案默认值
+        let b = hello(&mut c);
+        let sid_b = c.sessions[&b].engine_sid.expect("新会话应有引擎会话");
+        let eng = c.engine.as_mut().unwrap();
+        assert!(eng.get_option(sid_b, "ascii_mode"), "新会话要继承英文模式");
+        assert!(eng.get_option(sid_b, "s2t"), "新会话要继承繁体");
+        assert_eq!(status_of(&mut c, b), Status { ascii: true, traditional: true }, "所有会话看到同一个状态");
+        // 反过来在 b 里切换,已存在的 a 也要跟着变
+        c.handle(Request::Toggle { session: b, what: TOGGLE_ASCII });
+        assert!(!c.engine.as_mut().unwrap().get_option(sid_a, "ascii_mode"), "已存在的会话也要切换");
+        assert_eq!(status_of(&mut c, a), Status { ascii: false, traditional: true });
+    }
+
+    #[test]
+    fn toggling_persists_the_status() {
+        let dir = std::env::temp_dir().join(format!("typeinput-core-state-{}", std::process::id()));
+        let path = dir.join("state.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut c: Core<Mock> = Core::new("wanxiang");
+        c.set_engine(Mock::default());
+        c.set_state_path(path.clone());
+        let s = hello(&mut c);
+        c.handle(Request::Toggle { session: s, what: TOGGLE_TRADITIONAL });
+        let saved = crate::state::load(&path).expect("切换后应写盘");
+        assert!(saved.traditional && !saved.ascii);
+        // 新进程恢复:set_status 后新会话继承
+        let mut c2: Core<Mock> = Core::new("wanxiang");
+        c2.set_engine(Mock::default());
+        c2.set_status(saved);
+        let s2 = hello(&mut c2);
+        assert_eq!(status_of(&mut c2, s2), saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_follows_direct_engine_option_changes() {
+        let mut c: Core<Mock> = Core::new("wanxiang");
+        c.set_engine(Mock::default());
+        let s = hello(&mut c);
+        let sid = c.sessions[&s].engine_sid.expect("Hello 时就建好引擎会话");
+        // 模拟 Shift 单击:引擎自己把 ascii_mode 切了(ascii_composer),不经过我们的 Toggle
+        c.engine.as_mut().unwrap().set_option(sid, "ascii_mode", true);
+        assert!(!status_of(&mut c, s).ascii, "还没回读前全局状态没变");
+        let _ = key(&mut c, s, 'n');
+        assert!(status_of(&mut c, s).ascii, "处理完键后应回读引擎状态,托盘才不会停在旧值");
+    }
+
+    #[test]
+    fn sync_request_reaches_the_engine() {
+        let mut c: Core<Mock> = Core::new("wanxiang");
+        c.set_engine(Mock::default());
+        let s = hello(&mut c);
+        assert_eq!(c.handle(Request::Sync { session: s }).0, Response::Ok);
+        assert!(c.sync_user_data());
+        assert_eq!(c.engine.as_ref().unwrap().sync_calls.len(), 1, "同步要真的落到引擎上");
+        // 未知会话 → NoSession(tip 会重连)
+        assert_eq!(c.handle(Request::Sync { session: 99 }).0, Response::NoSession);
     }
 
     #[test]

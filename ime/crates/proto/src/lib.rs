@@ -43,6 +43,10 @@ pub enum Request {
     GetStatus { session: u32 },
     /// 切换一个状态位:`TOGGLE_ASCII` 或 `TOGGLE_TRADITIONAL`。应答是切换后的 `Response::Status`。
     Toggle { session: u32, what: u8 },
+    /// 同步用户词库(Rime 的 `sync_user_data`):把本账户的学习结果写进 `<user_dir>/sync/`,
+    /// 并合并那里已有的其它安装(跨账户同步靠把 sync 目录指向同一处)。
+    /// 应答立刻返回 `Ok`,真正的同步在后台线程做(一次可能几秒,不能卡打字)。
+    Sync { session: u32 },
 }
 
 pub const TOGGLE_ASCII: u8 = 1;
@@ -201,6 +205,10 @@ pub fn encode_request(r: &Request) -> Vec<u8> {
             w.u32(*session);
             w.u8(*what);
         }
+        Request::Sync { session } => {
+            w.u8(11);
+            w.u32(*session);
+        }
     }
     w.0
 }
@@ -222,6 +230,7 @@ pub fn decode_request(buf: &[u8]) -> Result<Request, Result<u8, DecodeError>> {
             8 => Request::Poll { session: r.u32()? },
             9 => Request::GetStatus { session: r.u32()? },
             10 => Request::Toggle { session: r.u32()?, what: r.u8()? },
+            11 => Request::Sync { session: r.u32()? },
             _ => return Ok(None),
         }))
     })();
@@ -368,6 +377,7 @@ mod tests {
         rt_req(Request::Poll { session: 4 });
         rt_req(Request::GetStatus { session: 5 });
         rt_req(Request::Toggle { session: 6, what: TOGGLE_TRADITIONAL });
+        rt_req(Request::Sync { session: 7 });
     }
 
     #[test]

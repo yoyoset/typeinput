@@ -116,6 +116,19 @@
 - `python -I` 不会把脚本所在目录加进 `sys.path`,同目录模块的 import 会失败;验证脚本里叠层失败必须中止,
   否则后面的结果表其实是"没叠层"的(曾经因此看到一整张假表)。
 
+- **引擎的开关是"每会话一份",而用户以为它是全局的**:中/英、简/繁以前存在引擎会话里,TSF 又是每线程一个会话,
+  于是换一个窗口/重启就回到方案默认值(用户实测:"切了繁体,新窗口又变简体")。现在 server 持一份全局 `Status`,
+  新会话创建时应用、切换时应用到**所有**会话并写 `%APPDATA%\TypeInput\state.txt`。
+  注意反向也要通:Shift 单击、方案里的快捷键(Ctrl+Shift+4)是**直接改引擎选项**、绕过我们的 Toggle 的,
+  所以处理完按键要从引擎回读(`read_status`),否则托盘显示会停在旧值。
+- **词库同步不能放在按键路径上**:`sync_user_data` 要合并 LevelDB、可能几秒;放在 serve 线程里会冻住所有按键。
+  现在托盘菜单只发一个请求,server 丢给后台线程(同一时间只允许一个),并 `join_maintenance_thread` 等它真写完。
+- **`RimeSyncUserData` 有两个坑**:① 它走 `Deployer::RunTask("user_dict_sync")`,而这个任务由 **deployer 模块(levers)**
+  注册——不先 `RimeDeployerInitialize` 就会报 `unknown deployment task: user_dict_sync` 并返回 false(我们以前只在
+  "需要部署"时才调用它);现在**始终**调用。② 它内部先 `CleanupAllSessions()`,**所有引擎会话都被销毁**,
+  同步后必须把我们的 sid 全部作废并重建,否则之后的键全打到不存在的会话上(表现为"点了同步词库之后输入法变哑")。
+  同步期间按键直接放行(不等引擎锁),避免 250ms 超时把 tip 踢下线。
+
 ## 构建与工程
 
 - **"文档说都兜住了"不等于兜住了**:模块文档写"所有 COM 入口都用 catch_unwind 兜住",实际只有 11 个入口包了

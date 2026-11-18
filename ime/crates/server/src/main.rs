@@ -16,6 +16,7 @@ mod corrector;
 mod log;
 mod policy;
 mod shutdown;
+mod state;
 mod ui;
 
 use std::path::PathBuf;
@@ -133,19 +134,48 @@ fn start_engine(core: SharedCore, cfg: Config) {
         .expect("启动引擎线程");
 }
 
+/// 正在同步词库(同步要独占引擎,可能几秒)。按键在同步期间直接放行,不等引擎锁,
+/// 否则 250ms 超时会让 tip 断开重连、这期间打出来的字变成英文。
+static SYNCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn serve(mut pipe: std::fs::File, core: SharedCore, ui: ui::UiHandle, trig: Arc<corrector::Trigger>) {
     let mut mine: Vec<u32> = Vec::new();
     while let Ok(frame) = proto::read_frame(&mut pipe) {
         let t0 = std::time::Instant::now();
         let (resp, cmd) = match proto::decode_request(&frame) {
+            Ok(req) if SYNCING.load(std::sync::atomic::Ordering::SeqCst) && matches!(req, Request::Key { .. }) => {
+                // 同步占着引擎:这个键先交给应用,别让它等。
+                (Response::Key { eat: false, commit: None, ui: None }, None)
+            }
             Ok(req) => {
                 let is_hello = matches!(req, Request::Hello { .. });
+                let is_sync = matches!(req, Request::Sync { .. });
                 // 会改变输入状态、或者需要尽快拿到引擎的请求:先让纠错线程放弃手上的活,再去拿引擎锁
                 if matches!(req, Request::Key { .. } | Request::Select { .. } | Request::Clear { .. } | Request::Focus { .. } | Request::Bye { .. } | Request::Hello { .. } | Request::GetStatus { .. }) {
                     corrector::KEY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 let session_of_key = if let Request::Key { session, .. } = &req { Some(*session) } else { None };
                 let (r, c) = core.lock().unwrap_or_else(|p| p.into_inner()).handle(req);
+                if is_sync {
+                    // 同步要合并 LevelDB、可能几秒:丢到后台,绝不占按键线程。同一时间只允许一个。
+                    if !SYNCING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let core2 = core.clone();
+                        let ui2 = ui.clone();
+                        let spawned = std::thread::Builder::new().name("rime-sync".into()).spawn(move || {
+                            let t = std::time::Instant::now();
+                            let ok = core2.lock().unwrap_or_else(|p| p.into_inner()).sync_user_data();
+                            log::log(&format!("词库同步{} 耗时 {:?}", if ok { "完成" } else { "失败(引擎未就绪?)" }, t.elapsed()));
+                            ui2.send(core::UiCmd::Hide); // 同步会清掉组词,候选窗也收起来
+                            SYNCING.store(false, std::sync::atomic::Ordering::SeqCst);
+                        });
+                        if spawned.is_err() {
+                            SYNCING.store(false, std::sync::atomic::Ordering::SeqCst);
+                            log::log("词库同步:后台线程启动失败");
+                        }
+                    } else {
+                        log::log("词库同步:已有一次在跑,忽略");
+                    }
+                }
                 if let (Some(sess), Response::Key { ui: Some(_), .. }) = (session_of_key, &r) {
                     trig.notify(sess); // 还在组词:停顿后算纠错
                 }
@@ -202,6 +232,12 @@ fn main() {
     let core: SharedCore = {
         let mut c = core::Core::new(&cfg.schema);
         c.set_punct(cfg.punct);
+        // 恢复上次的中/英、简/繁(见 state.rs);新会话创建时会应用这份状态
+        if let Some(st) = state::load(&cfg.state_path) {
+            log::log(&format!("恢复输入状态 ascii={} traditional={}", st.ascii, st.traditional));
+            c.set_status(st);
+        }
+        c.set_state_path(cfg.state_path.clone());
         Arc::new(Mutex::new(c))
     };
     let ui = ui::spawn();

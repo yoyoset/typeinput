@@ -47,4 +47,6 @@ pub trait Engine {
     /// 读/写 Rime 的开关选项(ascii_mode、s2t、zh_simp……)。
     fn get_option(&mut self, sid: SessionId, name: &str) -> bool;
     fn set_option(&mut self, sid: SessionId, name: &str, value: bool);
+    /// 同步用户词库(Rime 的 `sync_user_data` + 等 maintenance 结束)。可能耗时数秒,调用方放后台线程。
+    fn sync_user_data(&mut self) -> bool;
 }
