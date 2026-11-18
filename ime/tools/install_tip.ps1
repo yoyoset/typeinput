@@ -8,11 +8,12 @@
   这是开发辅助脚本,不是安装器(P5 才做真正的安装/卸载)。
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File ime\tools\install_tip.ps1 -Name tip_r1.dll
+  powershell -ExecutionPolicy Bypass -File ime\tools\install_tip.ps1 -Name tip_r1.dll -Build release -Autostart
 #>
-param([Parameter(Mandatory)][string]$Name, [switch]$Autostart)
+param([Parameter(Mandatory)][string]$Name, [switch]$Autostart, [ValidateSet('debug', 'release')][string]$Build = 'debug')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$build = Join-Path $PSScriptRoot '..\target\debug'
+$src = Join-Path $PSScriptRoot "..\target\$Build"
 $dst = 'C:\Program Files\TypeInput'
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
 
@@ -20,9 +21,9 @@ New-Item -ItemType Directory -Force -Path $dst | Out-Null
 Get-Process -Name 'typeinput-server' -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 500
 
-Copy-Item (Join-Path $build 'typeinput_tip.dll') (Join-Path $dst $Name) -Force
-Copy-Item (Join-Path $build 'typeinput-server.exe') (Join-Path $dst 'typeinput-server.exe') -Force
-Copy-Item (Join-Path $build 'tsfctl.exe') (Join-Path $dst 'tsfctl.exe') -Force
+Copy-Item (Join-Path $src 'typeinput_tip.dll') (Join-Path $dst $Name) -Force
+Copy-Item (Join-Path $src 'typeinput-server.exe') (Join-Path $dst 'typeinput-server.exe') -Force
+Copy-Item (Join-Path $src 'tsfctl.exe') (Join-Path $dst 'tsfctl.exe') -Force
 & (Join-Path $dst 'tsfctl.exe') install (Join-Path $dst $Name) --machine --tip=main
 if ($LASTEXITCODE -ne 0) { throw "tsfctl install 失败,退出码 $LASTEXITCODE" }
 

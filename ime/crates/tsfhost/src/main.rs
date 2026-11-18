@@ -4,6 +4,8 @@
 //!
 //! 用法: tsfhost [--mode inline|noinline] [--keys nihao] [--then space|enter|esc|none]
 //!   --class edit|richedit   用哪种文本控件(默认 edit)
+//!   --keys 里:`<` = 退格,`^` = Shift;字母数字直接用,常用标点(.,;/\`[]'-=)按真实键码发,
+//!   所以可以用 `--keys "192.168.1.1"` 回归 IP 地址这类标点场景。
 //! 这个宿主是 P1 以后的回归测试基线:同样的按键序列,换成真输入法后结果应当一致。
 
 use std::time::{Duration, Instant};
@@ -62,23 +64,88 @@ fn post_key(target: HWND, vk: u32) {
     }
 }
 
+/// 每个键按下/抬起之间的间隔(毫秒),`--gap` 设置。快速打字压力测试用小值。
+static GAP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(60);
+
+/// `--keys` 里的字符 → (虚拟键码, 是否需要按住 Shift)。字母数字直接用 ASCII,标点用 VK_OEM_*
+/// (和真实键盘一致,否则 '.'(0x2E)会被当成 VK_DELETE)。`<` 是退格,`^` 是 Shift。
+fn vk_of(ch: char) -> (u32, bool) {
+    match ch {
+        '<' => (VK_BACK.0 as u32, false),
+        '^' => (VK_SHIFT.0 as u32, false),
+        ' ' => (VK_SPACE.0 as u32, false),
+        '.' => (VK_OEM_PERIOD.0 as u32, false),
+        ',' => (VK_OEM_COMMA.0 as u32, false),
+        ';' => (VK_OEM_1.0 as u32, false),
+        ':' => (VK_OEM_1.0 as u32, true),
+        '/' => (VK_OEM_2.0 as u32, false),
+        '?' => (VK_OEM_2.0 as u32, true),
+        '`' => (VK_OEM_3.0 as u32, false),
+        '[' => (VK_OEM_4.0 as u32, false),
+        '{' => (VK_OEM_4.0 as u32, true),
+        '\\' => (VK_OEM_5.0 as u32, false),
+        '|' => (VK_OEM_5.0 as u32, true),
+        ']' => (VK_OEM_6.0 as u32, false),
+        '}' => (VK_OEM_6.0 as u32, true),
+        '\'' => (VK_OEM_7.0 as u32, false),
+        '"' => (VK_OEM_7.0 as u32, true),
+        '-' => (VK_OEM_MINUS.0 as u32, false),
+        '_' => (VK_OEM_MINUS.0 as u32, true),
+        '=' => (VK_OEM_PLUS.0 as u32, false),
+        '+' => (VK_OEM_PLUS.0 as u32, true),
+        '!' => (0x31, true),
+        '@' => (0x32, true),
+        '#' => (0x33, true),
+        '$' => (0x34, true),
+        '%' => (0x35, true),
+        '&' => (0x37, true),
+        '*' => (0x38, true),
+        '(' => (0x39, true),
+        ')' => (0x30, true),
+        c => (c.to_ascii_uppercase() as u32, false),
+    }
+}
+
+/// 构造一个键盘 INPUT 事件。
+fn mk_input(vk: u32, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    let sc = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) } as u16;
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), wScan: sc, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    }
+}
+
 /// 真实输入路径:SendInput 会进系统输入队列,只有前台窗口是本宿主时才发,否则放弃。
 fn send_key(top: HWND, vk: u32) -> bool {
+    let gap = GAP_MS.load(std::sync::atomic::Ordering::Relaxed);
     unsafe {
         if GetForegroundWindow() != top {
             return false;
         }
-        let sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) as u16;
-        let mk = |flags: KEYBD_EVENT_FLAGS| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), wScan: sc, dwFlags: flags, time: 0, dwExtraInfo: 0 },
-            },
-        };
-        SendInput(&[mk(KEYBD_EVENT_FLAGS(0))], std::mem::size_of::<INPUT>() as i32);
-        pump(60);
-        SendInput(&[mk(KEYEVENTF_KEYUP)], std::mem::size_of::<INPUT>() as i32);
-        pump(60);
+        SendInput(&[mk_input(vk, KEYBD_EVENT_FLAGS(0))], std::mem::size_of::<INPUT>() as i32);
+        pump(gap);
+        SendInput(&[mk_input(vk, KEYEVENTF_KEYUP)], std::mem::size_of::<INPUT>() as i32);
+        pump(gap);
+        true
+    }
+}
+
+/// 按住 Shift 发一个键(`: ? " {` 这些字符需要)。Shift 单击会切中英文,所以必须"按住发键再松开",
+/// Rime 不会把这种 Shift 当成单击切换。
+fn send_key_shifted(top: HWND, vk: u32) -> bool {
+    let gap = GAP_MS.load(std::sync::atomic::Ordering::Relaxed);
+    let shift = VK_SHIFT.0 as u32;
+    unsafe {
+        if GetForegroundWindow() != top {
+            return false;
+        }
+        SendInput(&[mk_input(shift, KEYBD_EVENT_FLAGS(0))], std::mem::size_of::<INPUT>() as i32);
+        pump(gap.min(20));
+        SendInput(&[mk_input(vk, KEYBD_EVENT_FLAGS(0))], std::mem::size_of::<INPUT>() as i32);
+        pump(gap);
+        SendInput(&[mk_input(vk, KEYEVENTF_KEYUP)], std::mem::size_of::<INPUT>() as i32);
+        SendInput(&[mk_input(shift, KEYEVENTF_KEYUP)], std::mem::size_of::<INPUT>() as i32);
+        pump(gap);
         true
     }
 }
@@ -188,24 +255,54 @@ fn main() -> Result<()> {
         );
         println!("ActivateProfile(仅本进程): {:?}", r);
         r?;
-        pump(800);
+        // --wait:激活后等多久再开始打字(默认 800ms)。用来复现"刚切进来就打"的场景。
+        let wait_ms: u64 = arg("--wait", "800").parse().unwrap_or(800);
+        pump(wait_ms);
         // 激活后挪走焦点再切回,让 TSF 为编辑框重新绑定文档
         let _ = SetFocus(Some(top));
-        pump(200);
+        pump(50);
         let _ = SetFocus(Some(edit));
-        pump(400);
+        pump(50);
         let use_send = arg("--input", "send") == "send";
-        for ch in keys.chars() {
-            if use_send {
-                if !send_key(top, ch.to_ascii_uppercase() as u32) {
-                    println!("前台窗口不是本宿主,中止发送(避免打进别的窗口)");
-                    break;
+        GAP_MS.store(arg("--gap", "60").parse().unwrap_or(60), std::sync::atomic::Ordering::Relaxed);
+        let repeat: usize = arg("--repeat", "1").parse().unwrap_or(1);
+        // keys 里的 `<` 表示退格。压力测试:用 `--then enter` + `--repeat N`,每轮的期望结果由本地模拟得出
+        // (字母入栈、退格出栈,回车上屏原始字母),和编辑框实际内容逐轮比较。
+        let mut expected = String::new();
+        let mut aborted = false;
+        'outer: for _round in 0..repeat {
+            let mut buf = String::new();
+            for ch in keys.chars() {
+                let (vk, shift) = vk_of(ch);
+                if ch == '<' {
+                    buf.pop();
+                } else if ch != '^' {
+                    buf.push(ch);
                 }
-            } else {
-                post_key(edit, ch.to_ascii_uppercase() as u32);
+                if use_send {
+                    let sent = if shift { send_key_shifted(top, vk) } else { send_key(top, vk) };
+                    if !sent {
+                        println!("前台窗口不是本宿主,中止发送(避免打进别的窗口)");
+                        aborted = true;
+                        break 'outer;
+                    }
+                } else {
+                    post_key(edit, vk);
+                }
+            }
+            if repeat > 1 {
+                // 每轮用回车上屏,下一轮重新开始;最后一轮的回车留给下面的 --then 处理
+                expected.push_str(&buf);
+                if _round + 1 < repeat {
+                    send_key(top, VK_RETURN.0 as u32);
+                    pump(60);
+                }
             }
         }
-        println!("输入 {keys:?} 后,编辑框内容: {:?}", edit_text(edit));
+        if repeat > 1 && !aborted {
+            pump(300);
+        }
+        println!("输入 {keys:?}×{repeat} 后,编辑框内容: {:?}", edit_text(edit));
         let tvk = match then.as_str() {
             "space" => Some(VK_SPACE.0 as u32),
             "enter" => Some(VK_RETURN.0 as u32),
@@ -220,7 +317,18 @@ fn main() -> Result<()> {
             }
         }
         pump(300);
-        println!("按 {then} 后,编辑框内容: {:?}", edit_text(edit));
+        let got = edit_text(edit);
+        println!("按 {then} 后,编辑框内容: {:?}", got);
+        // 控制台的编码不可靠(中文常被显示成乱码),同时给出码点,便于机器核对
+        println!("码点: {}", got.chars().map(|c| format!("{:04X}", c as u32)).collect::<Vec<_>>().join(" "));
+        if repeat > 1 && !aborted {
+            let ok = got == expected;
+            println!("压力测试 {repeat} 轮(间隔 {} ms): {} 期望 {} 个字符,实际 {} 个", GAP_MS.load(std::sync::atomic::Ordering::Relaxed), if ok { "全部正确" } else { "**有丢键/多键**" }, expected.chars().count(), got.chars().count());
+            if !ok {
+                println!("  期望: {expected:?}
+  实际: {got:?}");
+            }
+        }
 
         let _ = DestroyWindow(top);
         pump(100);

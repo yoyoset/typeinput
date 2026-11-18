@@ -24,7 +24,10 @@ fn key(session: u32, ch: char) -> Request {
 #[test]
 fn type_nihao_through_real_server() {
     if !PathBuf::from(WEASEL).join("rime.dll").exists() {
-        eprintln!("跳过:没装小狼毫");
+        if std::env::var_os("TYPEINPUT_REQUIRE_E2E").is_some() {
+            panic!("TYPEINPUT_REQUIRE_E2E=1 but Weasel is not installed");
+        }
+        eprintln!("skip: Weasel not installed");
         return;
     }
     let user = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rime_user_e2e");

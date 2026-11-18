@@ -5,10 +5,24 @@
 //!
 //! 配置层的约定(全局原则里的"配置管理"):
 //!   1. 内置默认值 → 2. 配置文件覆盖 → 3. 环境变量 TYPEINPUT_* 覆盖(用于测试/排查)。
+//!
 //!   路径里的 `%APPDATA%` / `%LOCALAPPDATA%` / `%PROGRAMFILES%` 等在读取时展开。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// 标点策略(配置项 `punct`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PunctMode {
+    /// 默认:跟着中/英模式走(Shift 切英文后标点变半角),另外**数字后面**的 `. , :` 保持半角,
+    /// 这样 IP 地址、小数、版本号在中文模式下也能直接打。
+    #[default]
+    Auto,
+    /// 永远半角(代码/地址优先)。
+    Ascii,
+    /// 永远交给引擎按方案转成中文标点(`。` `，`;万象的数字分隔符双按等行为也保持原样)。
+    Chinese,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -18,12 +32,13 @@ pub struct Config {
     pub user_dir: PathBuf,
     /// 启动时选用的方案 id。
     pub schema: String,
+    /// 标点策略,见 [`PunctMode`]。
+    pub punct: PunctMode,
     /// 日志目录。
     pub log_dir: PathBuf,
 }
 
-pub fn parse_kv(text: &str) -> BTreeMap<String, String> {
-    let mut m = BTreeMap::new();
+pub fn parse_kv(text: &str) -> BTreeMap<String, String> {    let mut m = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() || line.starts_with('#') {
@@ -36,6 +51,19 @@ pub fn parse_kv(text: &str) -> BTreeMap<String, String> {
         }
     }
     m
+}
+
+fn is_truthy(v: &str) -> bool {
+    !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+}
+
+/// `punct = auto|ascii|chinese`;`1/0` 也认(兼容 `literal_punct = 1/0`)。
+fn parse_punct(v: &str) -> PunctMode {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "ascii" | "half" | "1" | "true" | "on" | "yes" => PunctMode::Ascii,
+        "chinese" | "zh" | "0" | "false" | "off" | "no" => PunctMode::Chinese,
+        _ => PunctMode::Auto,
+    }
 }
 
 /// 展开 `%NAME%`;`lookup` 返回 None 的名字原样保留(便于在日志里看出没展开)。
@@ -72,9 +100,10 @@ impl Config {
     pub fn defaults(lookup: &dyn Fn(&str) -> Option<String>) -> Config {
         let e = |s: &str| PathBuf::from(expand_vars(s, lookup));
         Config {
-            shared_dir: e(r"%PROGRAMFILES%\Rime\weasel-0.17.4\data"),
+            shared_dir: default_shared_dir(lookup),
             user_dir: e(r"%APPDATA%\TypeInput\rime"),
             schema: "luna_pinyin_simp".into(),
+            punct: PunctMode::Auto,
             log_dir: e(r"%LOCALAPPDATA%\TypeInput\log"),
         }
     }
@@ -88,6 +117,8 @@ impl Config {
                 "rime_shared_dir" => self.shared_dir = p(),
                 "rime_user_dir" => self.user_dir = p(),
                 "schema" => self.schema = v.clone(),
+                "punct" => self.punct = parse_punct(v),
+                "literal_punct" => self.punct = if is_truthy(v) { PunctMode::Ascii } else { PunctMode::Chinese },
                 "log_dir" => self.log_dir = p(),
                 _ => unknown.push(k.clone()),
             }
@@ -96,16 +127,78 @@ impl Config {
     }
 }
 
+/// 默认的 Rime 共享数据目录。
+///
+/// 不写死版本号(以前写的是 `weasel-0.17.4`,升级小狼毫后默认值就失效)。顺序:
+///   1. 小狼毫安装器写的注册表(`WeaselRoot`/`InstallDir`)——最准;
+///   2. `%PROGRAMFILES%\Rime\weasel-*` 里最新的那个目录;
+///   3. 旧的字面默认值(实在找不到时)。
+fn default_shared_dir(lookup: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(root) = weasel_root_from_registry() {
+        let data = root.join("data");
+        if data.is_dir() {
+            return data;
+        }
+    }
+    if let Some(pf) = lookup("PROGRAMFILES") {
+        let base = PathBuf::from(pf).join("Rime");
+        let mut best: Option<PathBuf> = None;
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let is_weasel = p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("weasel-")).unwrap_or(false);
+                if is_weasel && p.join("data").is_dir() && best.as_ref().map(|b| p > *b).unwrap_or(true) {
+                    best = Some(p);
+                }
+            }
+        }
+        if let Some(b) = best {
+            return b.join("data");
+        }
+    }
+    PathBuf::from(expand_vars(r"%PROGRAMFILES%\Rime\weasel-0.17.4\data", lookup))
+}
+
+/// 从小狼毫的注册表项里取安装根目录(32 位安装器写在 WOW6432Node 下)。
+fn weasel_root_from_registry() -> Option<PathBuf> {
+    for key in [r"SOFTWARE\WOW6432Node\Rime\Weasel", r"SOFTWARE\Rime\Weasel"] {
+        if let Ok(k) = windows_registry::LOCAL_MACHINE.open(key) {
+            for name in ["WeaselRoot", "InstallDir"] {
+                if let Ok(v) = k.get_string(name) {
+                    let p = PathBuf::from(v);
+                    if p.join("data").is_dir() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+///
 /// 要不要重新部署:没有部署标记,或者有任何源文件(用户目录里的 yaml)比标记新。
 ///
 /// 为什么看时间而不是只看标记存在:词库层工具改了 yaml 之后,正在运行的应用里的 tip 会在 1 秒内把被杀掉的 server
 /// 重新拉起,新 server 可能抢在工具写完之前启动——只看"标记存在"就会漏掉这次更新(实测遇到过,
 /// 表现是新词库没生效、server 日志里 deploy=false)。
+///
+/// 注意:哪些文件算"源"由 [`is_config_yaml`] 决定;librime 运行时自己写的状态文件(user.yaml 等)不算,
+/// 否则每次启动都会误判成"配置变了"而白白重新部署。
 pub fn needs_deploy(marker: Option<std::time::SystemTime>, sources: impl IntoIterator<Item = std::time::SystemTime>) -> bool {
     match marker {
         None => true,
         Some(m) => sources.into_iter().any(|s| s > m),
     }
+}
+
+/// 这个 yaml 是不是"配置源"(变了才需要重新部署)。
+/// `user.yaml`、`installation.yaml` 是 librime 运行时自己写的状态文件,每次运行都会更新,
+/// 不能当配置看——否则每次启动都重新部署(实测踩过,表现是 server 拉起总是慢 1 秒以上)。
+pub fn is_config_yaml(path: &std::path::Path) -> bool {
+    !matches!(
+        path.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+        "user.yaml" | "installation.yaml"
+    )
 }
 
 #[cfg(test)]
@@ -124,6 +217,15 @@ mod tests {
         assert!(!needs_deploy(Some(t(10)), [t(1), t(10)]), "标记不比源文件旧 → 不部署");
         assert!(needs_deploy(Some(t(10)), [t(1), t(11)]), "有源文件比标记新 → 重新部署");
         assert!(!needs_deploy(Some(t(10)), []));
+    }
+
+    #[test]
+    fn runtime_written_yaml_is_not_a_config_source() {
+        // 回归:user.yaml 是 librime 每次运行都写的状态文件,拿它当配置源会造成"每次启动都重新部署"
+        assert!(is_config_yaml(std::path::Path::new(r"rime\default.custom.yaml")));
+        assert!(is_config_yaml(std::path::Path::new(r"rime\typeinput_user.dict.yaml")));
+        assert!(!is_config_yaml(std::path::Path::new(r"rime\user.yaml")));
+        assert!(!is_config_yaml(std::path::Path::new(r"rime\installation.yaml")));
     }
 
     fn lk(n: &str) -> Option<String> {
@@ -160,5 +262,19 @@ mod tests {
         assert_eq!(c.schema, "wanxiang");
         assert_eq!(c.user_dir, PathBuf::from(r"C:\Users\u\AppData\Local\rime"));
         assert_eq!(unknown, vec!["typo_key".to_string()]);
+    }
+
+    #[test]
+    fn punct_modes_and_legacy_key() {
+        let d = Config::defaults(&lk);
+        assert_eq!(d.punct, PunctMode::Auto, "默认:中文标点 + 数字后半角 + 跟 Shift 走");
+        for (v, want) in [("auto", PunctMode::Auto), ("ascii", PunctMode::Ascii), ("chinese", PunctMode::Chinese), ("1", PunctMode::Ascii), ("0", PunctMode::Chinese)] {
+            let (c, unknown) = Config::defaults(&lk).apply(&parse_kv(&format!("punct = {v}")), &lk);
+            assert_eq!(c.punct, want, "{v}");
+            assert!(unknown.is_empty(), "{v}");
+        }
+        // 旧的键也认
+        let (c, _) = Config::defaults(&lk).apply(&parse_kv("literal_punct = 0"), &lk);
+        assert_eq!(c.punct, PunctMode::Chinese);
     }
 }

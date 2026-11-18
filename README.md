@@ -56,7 +56,8 @@ cargo test --workspace      # 没装小狼毫时,依赖 rime.dll 的测试自动
 cargo build
 
 # 部署(管理员 PowerShell;会往 C:\Program Files\TypeInput 复制文件并登记输入法,每次换个 -Name):
-powershell -ExecutionPolicy Bypass -File tools\install_tip.ps1 -Name tip_r1.dll
+#   -Build release 装优化构建(体积小、不弹控制台窗口);不加则用 target\debug
+powershell -ExecutionPolicy Bypass -File tools\install_tip.ps1 -Name tip_r1.dll -Build release -Autostart
 ```
 
 然后在"设置 → 时间和语言 → 语言和区域 → 中文(简体)→ 键盘"里能看到 **TypeInput**,`Win+空格` 切换。
@@ -76,12 +77,20 @@ python -I tools\rime_layer.py "%APPDATA%\TypeInput\rime_wanxiang"
 # 3. 写 %APPDATA%\TypeInput\config.txt:
 #      schema = wanxiang
 #      rime_user_dir = %APPDATA%\TypeInput\rime_wanxiang
+#      punct = auto             # 标点策略(默认):中文模式用中文标点(。，);Shift 切英文后半角;
+#                               # 中文模式下数字后面的 . , : 也保持半角(IP/小数/时间不用切模式)
+#                               # 可选:ascii(永远半角) / chinese(永远交给引擎)
 ```
 
 注意:接万象后新建会话要 0.5 秒左右,tip 在后台连接,所以**刚激活输入法的前半秒按键会放行**成原始字母。
 
 回归测试:`ime/target/debug/tsfhost.exe --tip main --keys nihao --then space` 应得到"你好";
 日志用 `dbgview.exe typeinput 600` 收集(先于被测应用启动)。
+一键回归(单测 + 真链路 7 个用例,不需要管理员):
+
+```
+powershell -ExecutionPolicy Bypass -File tools\regress.ps1
+```
 
 ## 仓库布局
 

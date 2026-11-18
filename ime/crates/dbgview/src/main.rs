@@ -2,6 +2,7 @@
 //!  - OutputDebugString(DebugView 的替代):读 DBWIN_BUFFER,只打印含过滤词的行
 //!  - 命名管道服务端 \\.\pipe\typeinput_probe(权限放开到 Everyone + Low 完整性)
 //!  - 本地 TCP 127.0.0.1:47123
+//!
 //! 用途:D2R 里文件写入全部失败,探针用这几条通道上报,同时实测它们在 D2R 里能不能用。
 //! 用法: dbgview [过滤词,默认 typeinput] [秒数,默认一直运行]
 

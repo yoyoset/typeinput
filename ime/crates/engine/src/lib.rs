@@ -44,4 +44,7 @@ pub trait Engine {
     fn select_schema(&mut self, sid: SessionId, schema: &str) -> bool;
     /// 当前输入的原始按键串(如 `nihap`),没有输入返回空串。
     fn raw_input(&mut self, sid: SessionId) -> String;
+    /// 读/写 Rime 的开关选项(ascii_mode、s2t、zh_simp……)。
+    fn get_option(&mut self, sid: SessionId, name: &str) -> bool;
+    fn set_option(&mut self, sid: SessionId, name: &str, value: bool);
 }

@@ -19,7 +19,7 @@ use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use proto::{Request, Response, Ui};
 use windows::core::*;
@@ -34,13 +34,11 @@ pub const PROFILE_TIP: GUID = GUID::from_u128(0xc93f1a6e_2b57_4d84_9e10_f3a7b5d8
 const GUID_UIELEMENT: GUID = GUID::from_u128(0x8d41b7f3_52c9_4e60_a1d8_09b3e7c5f264);
 
 const KEY_TIMEOUT: Duration = Duration::from_millis(250);
-const RECONNECT_EVERY: Duration = Duration::from_secs(1);
-const SPAWN_EVERY: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------- 基础设施
 static MODULE: AtomicIsize = AtomicIsize::new(0);
 
-fn exe_name() -> &'static str {
+pub(crate) fn exe_name() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
         let mut buf = [0u16; 520];
@@ -49,7 +47,7 @@ fn exe_name() -> &'static str {
     })
 }
 
-fn module_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn module_dir() -> Option<std::path::PathBuf> {
     let h = MODULE.load(Ordering::Relaxed);
     if h == 0 {
         return None;
@@ -61,7 +59,7 @@ fn module_dir() -> Option<std::path::PathBuf> {
 }
 
 /// 日志只走 OutputDebugString:P0 教训——写文件的人和读文件的人不是同一个账户(多开游戏用别的账户)时读不到。
-fn ods(msg: &str) {
+pub(crate) fn ods(msg: &str) {
     use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
     let line = format!("typeinput: pid={} {} | tip | {msg}", std::process::id(), exe_name());
     let w: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
@@ -79,159 +77,6 @@ fn guard<T>(default: T, what: &str, f: impl FnOnce() -> T) -> T {
     }
 }
 
-fn err_str<T>(r: &Result<T>) -> String {
-    match r {
-        Ok(_) => "ok".into(),
-        Err(e) => format!("ERR {:#010x}", e.code().0 as u32),
-    }
-}
-
-// ---------------------------------------------------------------- 与 server 的连接
-/// 与 server 的连接。
-///
-/// 连接(含 Hello)在**后台线程**里做:接万象后实测新建引擎会话要 530~600 ms(加载词典和 20 个 Lua),
-/// 而按键路径的超时只有 250 ms。如果在按键线程里同步连接,第一个键必超时,连接被当成故障断开,键被放行成原始字母。
-/// 连接完成之前的按键一律放行给应用;完成后下一个键起正常工作。
-struct Link {
-    client: Option<ipc::Client>,
-    session: u32,
-    next_try: Instant,
-    /// 后台线程连好后放在这里,按键线程下次 ensure 时领走。
-    pending: Arc<Mutex<Option<(ipc::Client, u32)>>>,
-    connecting: Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// 进程内限频拉起 server(多个线程各有一份 Link,拉起次数要全进程共享)。
-static LAST_SPAWN: Mutex<Option<Instant>> = Mutex::new(None);
-
-fn pipe_name() -> Option<&'static str> {
-    static NAME: OnceLock<Option<String>> = OnceLock::new();
-    NAME.get_or_init(|| ipc::pipe_name().ok()).as_deref()
-}
-
-fn spawn_server() {
-    use windows::Win32::System::Threading::*;
-    let Some(dir) = module_dir() else { return };
-    let exe = dir.join("typeinput-server.exe");
-    if !exe.exists() {
-        ods(&format!("找不到 server: {}", exe.display()));
-        return;
-    }
-    let wexe: Vec<u16> = exe.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-    let mut cmd: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain(std::iter::once(0)).collect();
-    let wdir: Vec<u16> = dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-    let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
-    let mut pi = PROCESS_INFORMATION::default();
-    let r = unsafe {
-        CreateProcessW(
-            PCWSTR(wexe.as_ptr()),
-            Some(PWSTR(cmd.as_mut_ptr())),
-            None,
-            None,
-            false,
-            CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-            None,
-            PCWSTR(wdir.as_ptr()),
-            &si,
-            &mut pi,
-        )
-    };
-    match r {
-        Ok(_) => unsafe {
-            let _ = CloseHandle(pi.hProcess);
-            let _ = CloseHandle(pi.hThread);
-            ods("已尝试拉起 server");
-        },
-        Err(e) => ods(&format!("拉起 server 失败 {e}")),
-    }
-}
-
-impl Link {
-    fn new() -> Link {
-        Link {
-            client: None,
-            session: 0,
-            next_try: Instant::now(),
-            pending: Arc::new(Mutex::new(None)),
-            connecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        }
-    }
-
-    fn drop_conn(&mut self, why: &str) {
-        if self.client.take().is_some() {
-            ods(&format!("与 server 的连接断开: {why}"));
-        }
-        self.session = 0;
-        self.next_try = Instant::now() + RECONNECT_EVERY;
-    }
-
-    /// 连接可用返回 true;否则(必要时)在后台发起连接并返回 false,**绝不阻塞按键线程**。
-    fn ensure(&mut self) -> bool {
-        use std::sync::atomic::Ordering::SeqCst;
-        if self.client.is_some() {
-            return true;
-        }
-        if let Some((c, s)) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            self.client = Some(c);
-            self.session = s;
-            return true;
-        }
-        if self.connecting.load(SeqCst) || Instant::now() < self.next_try {
-            return false;
-        }
-        self.next_try = Instant::now() + RECONNECT_EVERY;
-        let Some(name) = pipe_name() else { return false };
-        self.connecting.store(true, SeqCst);
-        let (pending, connecting) = (self.pending.clone(), self.connecting.clone());
-        let r = std::thread::Builder::new().name("typeinput-connect".into()).spawn(move || {
-            match ipc::Client::connect(name) {
-                Ok(mut c) => {
-                    let hello = Request::Hello { version: proto::VERSION, pid: std::process::id(), exe: exe_name().to_string() };
-                    // Hello 的应答要等 server 建好引擎会话,实测 ~600 ms;这里在后台所以可以等得久一点
-                    match c.call(&hello, Duration::from_secs(5)) {
-                        Ok(Response::HelloAck { session, version }) => {
-                            ods(&format!("已连接 server session={session} 协议 v{version}"));
-                            *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((c, session));
-                        }
-                        other => ods(&format!("Hello 失败: {other:?}")),
-                    }
-                }
-                Err(_) => {
-                    // server 没起来:限频拉起一次(正常情况由登录自启项启动,这里只是兜底)
-                    let mut g = LAST_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.map(|t| t.elapsed() > SPAWN_EVERY).unwrap_or(true) {
-                        *g = Some(Instant::now());
-                        drop(g);
-                        spawn_server();
-                    }
-                }
-            }
-            connecting.store(false, SeqCst);
-        });
-        if r.is_err() {
-            self.connecting.store(false, SeqCst);
-        }
-        false
-    }
-
-    fn call(&mut self, make: impl FnOnce(u32) -> Request, timeout: Duration) -> Option<Response> {
-        if !self.ensure() {
-            return None;
-        }
-        let req = make(self.session);
-        match self.client.as_mut()?.call(&req, timeout) {
-            Ok(Response::Unknown(t)) => {
-                ods(&format!("server 不认识请求类型 {t}(版本不一致?)"));
-                None
-            }
-            Ok(r) => Some(r),
-            Err(e) => {
-                self.drop_conn(&e.to_string());
-                None
-            }
-        }
-    }
-}
 
 // ---------------------------------------------------------------- 候选 UIElement
 #[derive(Default, Clone)]
@@ -239,6 +84,22 @@ struct CandData {
     items: Vec<String>,
     sel: u32,
 }
+
+// ---------------------------------------------------------------- COM 入口兜底
+/// panic 绝不能穿过 FFI 边界(会让宿主应用崩溃)。**每个** COM 入口都套这一层——包括
+/// 应用可以直接调的 `ITfUIElement` / `ITfCandidateListUIElement` / `ITfLangBarItem*` / `ITfEditSession`。
+/// 用法:`com_guard!("方法名", 出错时的默认值, { ...原函数体... })`。
+macro_rules! com_guard {
+    ($what:literal, $default:expr, $body:block) => {
+        crate::guard($default, $what, || $body)
+    };
+}
+
+// 子模块要在宏定义之后声明,才能看到 `com_guard!`(macro_rules 是文本作用域)
+mod langbar;
+mod link;
+
+use link::Link;
 
 #[implement(ITfCandidateListUIElement)]
 struct CandElement {
@@ -248,56 +109,66 @@ struct CandElement {
 
 impl ITfUIElement_Impl for CandElement_Impl {
     fn GetDescription(&self) -> Result<BSTR> {
-        Ok(BSTR::from("TypeInput candidates"))
+        com_guard!("GetDescription", Err(E_FAIL.into()), { Ok(BSTR::from("TypeInput candidates")) })
     }
     fn GetGUID(&self) -> Result<GUID> {
-        Ok(GUID_UIELEMENT)
+        com_guard!("GetGUID", Err(E_FAIL.into()), { Ok(GUID_UIELEMENT) })
     }
     fn Show(&self, bshow: BOOL) -> Result<()> {
-        if let Ok(mut g) = self.shown.lock() {
-            *g = bshow.as_bool();
-        }
-        Ok(())
+        com_guard!("UIElement::Show", Err(E_FAIL.into()), {
+            if let Ok(mut g) = self.shown.lock() {
+                *g = bshow.as_bool();
+            }
+            Ok(())
+        })
     }
     fn IsShown(&self) -> Result<BOOL> {
-        Ok(BOOL::from(self.shown.lock().map(|g| *g).unwrap_or(false)))
+        com_guard!("IsShown", Err(E_FAIL.into()), {
+            Ok(BOOL::from(self.shown.lock().map(|g| *g).unwrap_or(false)))
+        })
     }
 }
 
 impl ITfCandidateListUIElement_Impl for CandElement_Impl {
     fn GetUpdatedFlags(&self) -> Result<u32> {
-        Ok(TF_CLUIE_DOCUMENTMGR | TF_CLUIE_COUNT | TF_CLUIE_SELECTION | TF_CLUIE_STRING | TF_CLUIE_CURRENTPAGE)
+        com_guard!("GetUpdatedFlags", Err(E_FAIL.into()), {
+            Ok(TF_CLUIE_DOCUMENTMGR | TF_CLUIE_COUNT | TF_CLUIE_SELECTION | TF_CLUIE_STRING | TF_CLUIE_CURRENTPAGE)
+        })
     }
     fn GetDocumentMgr(&self) -> Result<ITfDocumentMgr> {
-        Err(E_NOTIMPL.into())
+        com_guard!("GetDocumentMgr", Err(E_FAIL.into()), { Err(E_NOTIMPL.into()) })
     }
     fn GetCount(&self) -> Result<u32> {
-        Ok(self.data.lock().map(|d| d.items.len() as u32).unwrap_or(0))
+        com_guard!("GetCount", Err(E_FAIL.into()), { Ok(self.data.lock().map(|d| d.items.len() as u32).unwrap_or(0)) })
     }
     fn GetSelection(&self) -> Result<u32> {
-        Ok(self.data.lock().map(|d| d.sel).unwrap_or(0))
+        com_guard!("GetSelection", Err(E_FAIL.into()), { Ok(self.data.lock().map(|d| d.sel).unwrap_or(0)) })
     }
     fn GetString(&self, uindex: u32) -> Result<BSTR> {
-        let d = self.data.lock().map_err(|_| Error::from(E_FAIL))?;
-        d.items.get(uindex as usize).map(|s| BSTR::from(s.as_str())).ok_or_else(|| E_INVALIDARG.into())
+        com_guard!("GetString", Err(E_FAIL.into()), {
+            let d = self.data.lock().map_err(|_| Error::from(E_FAIL))?;
+            d.items.get(uindex as usize).map(|s| BSTR::from(s.as_str())).ok_or_else(|| E_INVALIDARG.into())
+        })
     }
     // 服务端每次只给当前页,所以对应用来说永远是"一页"
     fn GetPageIndex(&self, pindex: *mut u32, usize_: u32, pupagecnt: *mut u32) -> Result<()> {
-        unsafe {
-            if !pupagecnt.is_null() {
-                *pupagecnt = 1;
+        com_guard!("GetPageIndex", Err(E_FAIL.into()), {
+            unsafe {
+                if !pupagecnt.is_null() {
+                    *pupagecnt = 1;
+                }
+                if !pindex.is_null() && usize_ >= 1 {
+                    *pindex = 0;
+                }
             }
-            if !pindex.is_null() && usize_ >= 1 {
-                *pindex = 0;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
     fn SetPageIndex(&self, _pindex: *const u32, _upagecnt: u32) -> Result<()> {
-        Ok(())
+        com_guard!("SetPageIndex", Err(E_FAIL.into()), { Ok(()) })
     }
     fn GetCurrentPage(&self) -> Result<u32> {
-        Ok(0)
+        com_guard!("GetCurrentPage", Err(E_FAIL.into()), { Ok(0) })
     }
 }
 
@@ -309,7 +180,8 @@ struct Session {
 
 impl ITfEditSession_Impl for Session_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        (self.f)(ec)
+        // 会话体是我们自己的闭包(会碰 TSF 文档),同样不能把 panic 漏给宿主
+        com_guard!("DoEditSession", Err(E_FAIL.into()), { (self.f)(ec) })
     }
 }
 
@@ -395,6 +267,16 @@ fn is_modifier(vk: u32) -> bool {
     matches!(vk, 0x10 | 0x11 | 0x12 | 0x14 | 0xA0..=0xA5)
 }
 
+/// 哪些键的**抬起**事件要送给引擎:除了"已被输入法处理"的占位键,全都送。
+///
+/// 这是小狼毫(Weasel)的做法:它的 `OnTestKeyUp` 不筛键,每个抬起都转给引擎。
+/// 万象的"退格限制"靠**任意一个键的抬起**复位(super_processor.lua 的 handle_backspace);
+/// 少送抬起,那个状态就会一直留着,表现为"有时候退格删不掉已上屏的字"。
+/// 代价是每个键多一次管道往返(~0.2 ms),换来的是引擎状态和真实键盘一致。
+fn release_relevant(vk: u32) -> bool {
+    vk != 0xE5 // VK_PROCESSKEY:已经被输入法自己处理过的占位键,没有键码可送
+}
+
 fn scan_of(lparam: isize) -> u32 {
     ((lparam >> 16) & 0xFF) as u32
 }
@@ -413,7 +295,12 @@ struct State {
     pb_show: bool,
     /// OnTestKeyDown 里已经向 server 问过的结果,OnKeyDown 复用(librime 没有 dry-run)。
     cache: Option<(u32, u32, Response)>,
+    /// OnTestKeyUp 里已经问过 server 的结果(同 `cache`,但是抬起事件)。
+    up_cache: Option<(u32, u32, Response)>,
     link: Link,
+    /// 语言栏按钮(任务栏"中/英"指示)和它的状态句柄。
+    langbar: langbar::Handle,
+    lb_item: Option<ITfLangBarItemButton>,
 }
 
 struct Shared(Mutex<State>);
@@ -423,13 +310,13 @@ unsafe impl Sync for Shared {}
 
 #[implement(ITfTextInputProcessorEx, ITfKeyEventSink, ITfThreadMgrEventSink, ITfCompositionSink)]
 struct Tip {
-    st: Shared,
+    st: Arc<Shared>,
 }
 
 impl Tip {
     fn new() -> Self {
         Tip {
-            st: Shared(Mutex::new(State {
+            st: Arc::new(Shared(Mutex::new(State {
                 tm: None,
                 tid: 0,
                 flags: 0,
@@ -441,8 +328,11 @@ impl Tip {
                 cand_data: Arc::new(Mutex::new(CandData::default())),
                 pb_show: true,
                 cache: None,
+                up_cache: None,
                 link: Link::new(),
-            })),
+                langbar: langbar::Handle::new(),
+                lb_item: None,
+            }))),
         }
     }
 }
@@ -466,11 +356,65 @@ fn do_activate(this: &Tip_Impl, ptim: Ref<ITfThreadMgr>, tid: u32, flags: u32) -
         st.tm = Some(tm.clone());
         st.tid = tid;
         st.flags = flags;
-        // 激活时就在后台开始连接,用户第一次按键时通常已经连好
-        st.link.ensure();
+        // 激活时就把连接建好(最多等 FIRST_KEY_WAIT)。切换输入法/切应用后用户往往马上就打字,
+        // 后台连接如果晚几毫秒,第一个字母就会被放行成英文(用户实测过)。
+        st.link.ensure_key();
+        let handle = st.langbar.clone();
+        drop(st);
+        install_langbar(this, &tm, handle);
     }
     ods(&format!("Activate tid={tid} flags={flags:#x} UILess={}", flags & TF_TMAE_UIELEMENTENABLEDONLY != 0));
     Ok(())
+}
+
+/// 在语言栏(任务栏托盘)里加"中/英"按钮。失败只记日志,不影响打字。
+fn install_langbar(this: &Tip_Impl, tm: &ITfThreadMgr, handle: langbar::Handle) {
+    use langbar::Action;
+    let st = this.st.clone();
+    let handler: langbar::Handler = Arc::new(move |a: Action| {
+        let (what, cur) = {
+            let g = lock(&st.0);
+            let cur = g.langbar.status();
+            match a {
+                Action::SetAscii(v) if v != cur.ascii => (proto::TOGGLE_ASCII, cur),
+                Action::SetTraditional(v) if v != cur.traditional => (proto::TOGGLE_TRADITIONAL, cur),
+                _ => return, // 已经是目标状态
+            }
+        };
+        let _ = cur;
+        let resp = lock(&st.0).link.call(|sess| Request::Toggle { session: sess, what }, KEY_TIMEOUT);
+        if let Some(Response::Status(s)) = resp {
+            let h = lock(&st.0).langbar.clone();
+            h.set_status(s); // 不持有状态锁:set_status 会回调进 TSF
+        }
+    });
+    let item = langbar::LangBarButton::create(handle, handler);
+    unsafe {
+        match tm.cast::<ITfLangBarItemMgr>().and_then(|mgr| {
+            let base: ITfLangBarItem = item.cast()?;
+            mgr.AddItem(&base)
+        }) {
+            Ok(()) => {
+                lock(&this.st.0).lb_item = Some(item);
+                ods("语言栏按钮已添加");
+            }
+            Err(e) => ods(&format!("添加语言栏按钮失败 {:#010x}", e.code().0 as u32)),
+        }
+    }
+}
+
+/// 向 server 要最新的输入状态并刷新语言栏图标。只在已连接时才问(不为这个去触发连接)。
+fn refresh_status(this: &Tip_Impl) {
+    let (resp, handle) = {
+        let mut g = lock(&this.st.0);
+        if !g.link.is_connected() {
+            return;
+        }
+        (g.link.call(|sess| Request::GetStatus { session: sess }, KEY_TIMEOUT), g.langbar.clone())
+    };
+    if let Some(Response::Status(s)) = resp {
+        handle.set_status(s);
+    }
 }
 
 #[allow(non_snake_case)]
@@ -486,6 +430,17 @@ impl ITfTextInputProcessor_Impl for Tip_Impl {
         guard(Ok(()), "Deactivate", || {
             ods("Deactivate");
             self.end_ui_element();
+            let (tm, item) = {
+                let mut st = lock(&self.st.0);
+                (st.tm.clone(), st.lb_item.take())
+            };
+            if let (Some(tm), Some(item)) = (tm, item) {
+                unsafe {
+                    if let (Ok(mgr), Ok(base)) = (tm.cast::<ITfLangBarItemMgr>(), item.cast::<ITfLangBarItem>()) {
+                        let _ = mgr.RemoveItem(&base);
+                    }
+                }
+            }
             let mut st = lock(&self.st.0);
             st.link.call(|s| Request::Bye { session: s }, Duration::from_millis(100));
             st.link = Link::new();
@@ -524,11 +479,15 @@ impl ITfThreadMgrEventSink_Impl for Tip_Impl {
         guard(Ok(()), "OnSetFocus", || {
             let gained = pdimfocus.is_some();
             let mut st = lock(&self.st.0);
-            if st.link.client.is_some() {
+            if st.link.is_connected() {
                 st.link.call(|s| Request::Focus { session: s, gained }, KEY_TIMEOUT);
             }
             if !gained {
                 st.cache = None;
+            }
+            drop(st);
+            if gained {
+                refresh_status(self); // 切到这个应用时,任务栏图标要显示它自己的模式
             }
             Ok(())
         })
@@ -766,9 +725,10 @@ impl Tip_Impl {
         if release {
             mods |= proto::MOD_RELEASE;
         }
-        let ch = if release { 0 } else { produce_char(vk, lparam) };
+        // 抬起也带上字符(小狼毫 ConvertKeyEvent 对按下/抬起走同一条路径):引擎才认得出这是哪个键的抬起。
+        let ch = produce_char(vk, lparam);
         let mut st = lock(&self.st.0);
-        st.link.call(|s| Request::Key { session: s, vk, ch, mods }, KEY_TIMEOUT)
+        st.link.call_for_key(|s| Request::Key { session: s, vk, ch, mods }, KEY_TIMEOUT)
     }
 }
 
@@ -799,9 +759,20 @@ impl ITfKeyEventSink_Impl for Tip_Impl {
     fn OnTestKeyDown(&self, _pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         guard(Ok(BOOL(0)), "OnTestKeyDown", || {
             let vk = wparam.0 as u32;
+            let scan = scan_of(lparam.0);
+            // 有的应用(Word 2010 x64)对一次按键连调多次 OnTestKeyDown:同一个键只问 server 一次,
+            // 否则引擎会把同一个键处理两遍(小狼毫用 pending 标记做同一件事)。
+            {
+                let st = lock(&self.st.0);
+                if let Some((v, s, r)) = &st.cache {
+                    if *v == vk && *s == scan {
+                        return Ok(BOOL::from(matches!(r, Response::Key { eat: true, .. })));
+                    }
+                }
+            }
             let resp = self.ask(vk, lparam.0, false);
             let eat = matches!(resp, Some(Response::Key { eat: true, .. }));
-            lock(&self.st.0).cache = resp.map(|r| (vk, scan_of(lparam.0), r));
+            lock(&self.st.0).cache = resp.map(|r| (vk, scan, r));
             Ok(BOOL::from(eat))
         })
     }
@@ -819,27 +790,71 @@ impl ITfKeyEventSink_Impl for Tip_Impl {
             };
             let resp = cached.or_else(|| self.ask(vk, lparam.0, false));
             let Some(Response::Key { eat, commit, ui }) = resp else { return Ok(BOOL(0)) };
+            // 被引擎处理、却没有产生上屏/预编辑的键(如 F4 方案选单里选了一项)可能改了模式:刷新图标
+            let mode_may_change = (eat && commit.is_none() && ui.is_none()) || (0x70..=0x7B).contains(&vk) || vk == 0x14;
             if let Some(pic) = pic.as_ref() {
                 self.apply(pic, commit, ui);
             } else if commit.is_some() || ui.is_some() {
                 ods("OnKeyDown 没有 context,无法写入文本");
             }
+            if mode_may_change {
+                refresh_status(self);
+            }
             Ok(BOOL::from(eat))
         })
     }
 
-    // 修饰键的释放要转发(Rime 的 Shift 单击切中英文靠它);其它键释放不关心
-    fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, _w: WPARAM, _l: LPARAM) -> Result<BOOL> {
-        Ok(BOOL(0))
+    // 抬起事件。TSF 的约定:OnTestKeyUp 返回 TRUE 才会接着调用 OnKeyUp。所以这里和按下一样"先问后用缓存":
+    // OnTestKeyUp 里问 server;只有引擎处理了这个键、或者产生了要写进应用的内容(上屏/预编辑变化)才返回 TRUE。
+    fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        guard(Ok(BOOL(0)), "OnTestKeyUp", || {
+            let vk = wparam.0 as u32;
+            if !release_relevant(vk) {
+                return Ok(BOOL(0));
+            }
+            let resp = self.ask(vk, lparam.0, true);
+            let want = {
+                let mut st = lock(&self.st.0);
+                let want = match &resp {
+                    Some(Response::Key { eat, commit, ui }) => *eat || commit.is_some() || *ui != st.last_ui,
+                    _ => false,
+                };
+                st.up_cache = if want { resp.map(|r| (vk, scan_of(lparam.0), r)) } else { None };
+                want
+            };
+            // Shift 单击切中英文:librime 在抬起时切了模式,却**不"吃"**这个键(eat=false),上面的 want
+            // 不成立、OnKeyUp 不会被调——语言栏必须在这里刷新,否则图标一直停在旧模式(用户实测)。
+            if is_modifier(vk) {
+                refresh_status(self);
+            }
+            Ok(BOOL::from(want))
+        })
     }
 
-    fn OnKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+    fn OnKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         guard(Ok(BOOL(0)), "OnKeyUp", || {
             let vk = wparam.0 as u32;
-            if is_modifier(vk) {
-                let _ = self.ask(vk, lparam.0, true);
+            if !release_relevant(vk) {
+                return Ok(BOOL(0));
             }
-            Ok(BOOL(0))
+            let scan = scan_of(lparam.0);
+            let cached = {
+                let mut st = lock(&self.st.0);
+                match st.up_cache.take() {
+                    Some((v, s, r)) if v == vk && s == scan => Some(r),
+                    _ => None,
+                }
+            };
+            let resp = cached.or_else(|| self.ask(vk, lparam.0, true));
+            let Some(Response::Key { eat, commit, ui }) = resp else { return Ok(BOOL(0)) };
+            if let Some(pic) = pic.as_ref() {
+                // 抬起也可能让引擎上屏或改预编辑(例如 Shift 单击切到英文模式时把预编辑上屏)
+                self.apply(pic, commit, ui);
+            }
+            if is_modifier(vk) || vk == 0x14 || (0x70..=0x7B).contains(&vk) {
+                refresh_status(self); // Shift 单击切中英文就是在抬起时发生的
+            }
+            Ok(BOOL::from(eat))
         })
     }
 
@@ -867,8 +882,12 @@ impl IClassFactory_Impl for Factory_Impl {
     }
 }
 
+/// COM 类工厂入口:由 COM 加载器(TSF)调用。
+///
+/// # Safety
+/// `rclsid` / `riid` / `ppv` 必须是调用方提供的有效指针(COM 加载器的约定);本函数会解引用它们。
 #[no_mangle]
-pub extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+pub unsafe extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     guard(E_FAIL, "DllGetClassObject", || unsafe {
         if rclsid.is_null() || riid.is_null() || ppv.is_null() {
             return E_INVALIDARG;
@@ -914,6 +933,16 @@ mod tests {
         let e: Vec<u16> = "a😀".encode_utf16().collect();
         let t: Vec<u16> = "😀".encode_utf16().collect();
         assert!(ends_with_units(&e, &t));
+    }
+
+    #[test]
+    fn which_releases_reach_the_engine() {
+        // 小狼毫的做法:每个键的抬起都送给引擎(万象用"任意键的抬起"复位退格限制等状态)
+        for vk in [0x08, 0x0D, 0x20, 0x1B, 0x25, 0x28, 0x2E, 0x70, 0x7B, 0x10, 0xA0, 0x11, 0x12, 0x14, 0x41, 0x5A, 0x30, 0xBC, 0xBE] {
+            assert!(release_relevant(vk), "{vk:#x} 的抬起要送给引擎");
+        }
+        // 只有"已被输入法处理"的占位键没有键码可送
+        assert!(!release_relevant(0xE5));
     }
 
     #[test]

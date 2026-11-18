@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 proto = { path = "../proto" }
 windows = { workspace = true }
+windows-registry = "0.6"

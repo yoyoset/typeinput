@@ -5,8 +5,9 @@
 //!   tsfctl uninstall [--machine]               完全撤销 install 做的事
 //!   tsfctl status                              列出本工具认识的条目是否存在
 //!
-//! 默认写 HKCU(不需要管理员);--machine 写 HKLM(需要管理员,对提权窗口/所有用户生效)。
-//! 注意:TSF 自己的输入法条目(RegisterProfile)是否只写 HKCU,以实测为准,见 status 输出。
+//! 默认目标是正式的 TypeInput;P0 探针要显式写 `--tip=probe`(以前默认是探针,
+//! `uninstall` 忘了带参数就会卸错东西)。`--machine` 写 HKLM(需管理员)。
+//! 默认写 HKCU(不需要管理员);TSF 自己的输入法条目是否只写 HKCU,以实测为准,见 status 输出。
 
 use windows::core::*;
 use windows::Win32::Foundation::E_FAIL;
@@ -30,7 +31,13 @@ const MAIN: (GUID, GUID, &str) = (
 const LANG_ZH_CN: u16 = 0x0804;
 
 fn tip() -> (GUID, GUID, &'static str) {
-    if std::env::args().any(|a| a == "--tip=main") { MAIN } else { PROBE }
+    // 默认正式输入法。P0 探针是历史工具,要用就显式 `--tip=probe`——
+    // 以前默认探针,导致 `uninstall` 忘带参数会卸错东西。
+    if std::env::args().any(|a| a == "--tip=probe") {
+        PROBE
+    } else {
+        MAIN
+    }
 }
 
 fn clsid_str() -> String {

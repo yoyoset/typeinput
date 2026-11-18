@@ -8,6 +8,8 @@
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+mod common;
+
 use proto::{Request, Response, Ui};
 
 struct Guard(Child);
@@ -53,10 +55,7 @@ fn type_and_wait(pipe: &mut ipc::Client, session: u32, text: &str, want_any: boo
 
 #[test]
 fn typo_correction_on_real_wanxiang() {
-    let Ok(dir) = std::env::var("TYPEINPUT_E2E_WANXIANG_DIR") else {
-        eprintln!("跳过:没有设置 TYPEINPUT_E2E_WANXIANG_DIR");
-        return;
-    };
+    let Some(dir) = common::wanxiang_dir() else { return };
     assert!(std::path::Path::new(&dir).join("typeinput_words.tsv").exists(), "目录里没有 typeinput_words.tsv:先运行 tools/rime_layer.py");
     let instance = format!("-typo{}", std::process::id());
     let child = Command::new(env!("CARGO_BIN_EXE_typeinput-server"))

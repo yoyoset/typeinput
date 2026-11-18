@@ -126,25 +126,45 @@ fn os_err(e: windows::core::Error) -> io::Error {
 
 impl Client {
     pub fn connect(name: &str) -> io::Result<Client> {
-        use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+        use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, ERROR_PIPE_BUSY};
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, SECURITY_ANONYMOUS,
             SECURITY_SQOS_PRESENT,
         };
+        use windows::Win32::System::Pipes::WaitNamedPipeW;
         use windows::Win32::System::Threading::CreateEventW;
         unsafe {
             let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-            // SECURITY_ANONYMOUS:不让 server 模拟我们的身份(最小权限)
-            let h = CreateFileW(
-                PCWSTR(w.as_ptr()),
-                (GENERIC_READ | GENERIC_WRITE).0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
-                None,
-            )
-            .map_err(os_err)?;
+            // 管道实例正好用完(server 刚接上一个客户端、下一个实例还没建好)时,CreateFileW 返回
+            // ERROR_PIPE_BUSY。这不是"server 没起来",等下一个实例就好——否则 tip 会当成故障,
+            // 白等一个重连周期(切换输入法后马上打字会丢键)。
+            let mut h = None;
+            for attempt in 0..20 {
+                // SECURITY_ANONYMOUS:不让 server 模拟我们的身份(最小权限)
+                match CreateFileW(
+                    PCWSTR(w.as_ptr()),
+                    (GENERIC_READ | GENERIC_WRITE).0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+                    None,
+                ) {
+                    Ok(x) => {
+                        h = Some(x);
+                        break;
+                    }
+                    Err(e) => {
+                        let err = os_err(e);
+                        if err.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && attempt < 19 {
+                            let _ = WaitNamedPipeW(PCWSTR(w.as_ptr()), 20);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            let h = h.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "管道一直忙"))?;
             let ev = CreateEventW(None, true, false, PCWSTR::null()).map_err(io::Error::other)?;
             Ok(Client { h, ev })
         }

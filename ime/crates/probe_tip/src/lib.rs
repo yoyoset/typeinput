@@ -6,6 +6,7 @@
 //!   - BeginUIElement 返回的 pbShow(应用允许不允许输入法自己画候选窗)
 //!   - 内联预编辑(composition)能否开始、SetText 是否成功、是否被应用提前终结
 //!   - 能否读到光标前的文字;提交文字能否出现在应用里
+//!
 //! 全部写入 %LOCALAPPDATA%\typeinput\probe.log,不联网。
 //!
 //! 行为(故意简单,便于对照):
@@ -775,8 +776,12 @@ impl IClassFactory_Impl for Factory_Impl {
     }
 }
 
+/// COM 类工厂入口(P0 探针)。由 COM 加载器调用。
+///
+/// # Safety
+/// `rclsid` / `riid` / `ppv` 必须是调用方提供的有效指针;本函数会解引用它们。
 #[no_mangle]
-pub extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+pub unsafe extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     unsafe {
         if rclsid.is_null() || riid.is_null() || ppv.is_null() {
             return E_INVALIDARG;

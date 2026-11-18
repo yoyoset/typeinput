@@ -7,7 +7,8 @@ use std::sync::Arc;
 use engine::keymap::map_key;
 use engine::typo::WordTable;
 use engine::{Engine, Snapshot};
-use proto::{Cand, Request, Response, Ui};
+use engine::config::PunctMode;
+use proto::{Cand, Request, Response, Status, Ui, TOGGLE_ASCII, TOGGLE_TRADITIONAL};
 
 /// 纠错候选在候选窗里的注释(也用来在界面上区分它们不是引擎给的)。
 pub const CORRECTION_COMMENT: &str = "纠错";
@@ -17,6 +18,18 @@ pub const CORRECTION_COMMENT: &str = "纠错";
 pub enum UiCmd {
     Show { ui: Ui, x: i32, y: i32, h: i32 },
     Hide,
+}
+
+/// 这些标点"像代码/地址,不像句子":可以让策略决定它们原样上屏,而不是变成中文标点。
+///
+/// 例外的两个是输入法的功能前缀,必须留给引擎:`` ` ``(反查)、`/`(万象符号菜单)。
+/// Ctrl/Alt 组合也不碰。
+fn punct_char(ch: u32, mods: u8) -> Option<char> {
+    if mods & (proto::MOD_CTRL | proto::MOD_ALT) != 0 {
+        return None;
+    }
+    let c = char::from_u32(ch)?;
+    (c.is_ascii_punctuation() && !matches!(c, '`' | '/')).then_some(c)
 }
 
 struct Sess {
@@ -31,6 +44,21 @@ struct Sess {
     gen: u64,
     /// 异步算出的纠错提议(已去掉当前页里已有的);输入一变就作废。
     corr: Vec<String>,
+    /// 应用里**光标前最近的字符**(只用于标点策略:判断"是不是在数字后面")。
+    /// 上屏的文字、原样交给应用的按键都记进来;退格退掉一个;方向键/失焦等会把它清空(不知道了)。
+    /// 长度封顶,只用来回答"紧挨着光标的那个字是什么"。
+    app_chars: Vec<char>,
+}
+
+/// `app_chars` 最多记这么多(只需要最后几个,封顶避免无界增长)。
+const APP_HISTORY: usize = 64;
+
+fn note_chars(s: &mut Sess, text: &str) {
+    s.app_chars.extend(text.chars());
+    let n = s.app_chars.len();
+    if n > APP_HISTORY {
+        s.app_chars.drain(..n - APP_HISTORY);
+    }
 }
 
 pub struct Core<E: Engine> {
@@ -48,6 +76,8 @@ pub struct Core<E: Engine> {
     /// 绝不碰用户正在输入的那个会话。
     words: Option<Arc<WordTable>>,
     probe: Option<usize>,
+    /// 标点策略。
+    punct: PunctMode,
 }
 
 /// 一次纠错计算任务:在 `gen` 这个时刻,会话的输入是 `input`,引擎首选是 `top0`。
@@ -65,6 +95,35 @@ pub struct CorrectionJob {
     pub top0_covers_input: bool,
 }
 
+/// 万象的繁体输出由 s2t / s2hk / s2tw 三个开关表示(s2s 是简体),朙月拼音是 zh_simp(开=简体)。
+const TRAD_OPTIONS: [&str; 3] = ["s2t", "s2hk", "s2tw"];
+
+fn is_luna(schema: &str) -> bool {
+    schema.starts_with("luna")
+}
+
+fn read_status<E: Engine>(eng: &mut E, sid: usize, schema: &str) -> Status {
+    let ascii = eng.get_option(sid, "ascii_mode");
+    let traditional = if is_luna(schema) {
+        !eng.get_option(sid, "zh_simp")
+    } else {
+        TRAD_OPTIONS.iter().any(|o| eng.get_option(sid, o))
+    };
+    Status { ascii, traditional }
+}
+
+/// 简繁切换。万象的 s2s/s2t/s2hk/s2tw 是一组单选,但通过 API 设置时 librime 不会自动互斥,要自己把其它的关掉。
+fn set_traditional<E: Engine>(eng: &mut E, sid: usize, schema: &str, on: bool) {
+    if is_luna(schema) {
+        eng.set_option(sid, "zh_simp", !on);
+        return;
+    }
+    for o in TRAD_OPTIONS {
+        eng.set_option(sid, o, on && o == "s2t");
+    }
+    eng.set_option(sid, "s2s", !on);
+}
+
 fn to_ui(s: Snapshot) -> Ui {
     Ui {
         preedit: s.preedit,
@@ -78,11 +137,32 @@ fn to_ui(s: Snapshot) -> Ui {
 
 impl<E: Engine> Core<E> {
     pub fn new(schema: &str) -> Self {
-        Core { engine: None, schema: schema.to_string(), sessions: HashMap::new(), next_id: 1, shown_by: None, spare: None, words: None, probe: None }
+        Core {
+            engine: None,
+            schema: schema.to_string(),
+            sessions: HashMap::new(),
+            next_id: 1,
+            shown_by: None,
+            spare: None,
+            words: None,
+            probe: None,
+            punct: PunctMode::Auto,
+        }
+    }
+
+    /// 标点策略(见 [`PunctMode`])。配置项 `punct`。
+    pub fn set_punct(&mut self, mode: PunctMode) {
+        self.punct = mode;
     }
 
     pub fn set_engine(&mut self, e: E) {
         self.engine = Some(e);
+    }
+
+    /// 优雅退出时把引擎取出来 drop 掉:`RimeEngine` 的 `Drop` 会 `RimeFinalize`,LevelDB 关库时
+    /// 把最近的用户词典写入落盘。取不出来就尽快退出(关机流程不能被卡住)。
+    pub fn take_engine(&mut self) -> Option<E> {
+        self.engine.take()
     }
 
     /// 引擎晚于连接就绪时,给已经连上的会话补建引擎会话(同样不留给第一个键)。
@@ -93,6 +173,8 @@ impl<E: Engine> Core<E> {
         }
     }
 
+    /// 只给单元测试用:是否需要补一个备用会话。
+    #[cfg(test)]
     pub fn wants_spare(&self) -> bool {
         self.engine.is_some() && self.spare.is_none()
     }
@@ -128,10 +210,16 @@ impl<E: Engine> Core<E> {
     }
 
     /// 用探测会话打一遍 `input`,返回首选候选文字(随后清空探测会话)。
-    pub fn probe_query(&mut self, input: &str) -> Option<String> {
+    /// 每打一个字符检查一次 `abort`:纠错是后台活,不能为了它把引擎锁占太久——
+    /// 切换输入法/切应用时的 Hello(建会话)就卡在这把锁后面,实测能等 60ms。
+    pub fn probe_query(&mut self, input: &str, abort: &dyn Fn() -> bool) -> Option<String> {
         let (eng, sid) = (self.engine.as_mut()?, self.probe?);
         eng.clear(sid);
         for ch in input.chars() {
+            if abort() {
+                eng.clear(sid);
+                return None;
+            }
             eng.process_key(sid, ch as i32, 0);
         }
         let top = eng.snapshot(sid).and_then(|s| s.cands.into_iter().next()).map(|c| c.text);
@@ -139,7 +227,8 @@ impl<E: Engine> Core<E> {
         top
     }
 
-    /// 会话当前的 gen(供调用方判断"用户是否又动过键盘")。
+    /// 只给单元测试用:会话当前的 gen。
+    #[cfg(test)]
     pub fn gen_of(&self, session: u32) -> Option<u64> {
         self.sessions.get(&session).map(|s| s.gen)
     }
@@ -182,16 +271,10 @@ impl<E: Engine> Core<E> {
         Some(ui)
     }
 
-    pub fn engine_ready(&self) -> bool {
-        self.engine.is_some()
-    }
-
+    /// 只给单元测试用:会话数。
+    #[cfg(test)]
     pub fn session_count(&self) -> usize {
         self.sessions.len()
-    }
-
-    pub fn exe_of(&self, session: u32) -> Option<&str> {
-        self.sessions.get(&session).map(|s| s.exe.as_str())
     }
 
     fn hide(&mut self, session: u32) -> Option<UiCmd> {
@@ -224,16 +307,19 @@ impl<E: Engine> Core<E> {
     /// 键处理后统一生成应答:取 commit 和当前显示状态,并决定候选窗动作。
     fn after_key(&mut self, session: u32, eat: bool) -> (Response, Option<UiCmd>) {
         let sid = self.engine_sid(session).expect("调用前已确认引擎和会话存在");
-        let eng = self.engine.as_mut().unwrap();
+        let eng = self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)");
         let commit = eng.take_commit(sid);
         let snap = eng.snapshot(sid);
         let covered = snap.as_ref().map(|x| x.covered).unwrap_or(false);
         let ui = snap.map(to_ui);
-        let s = self.sessions.get_mut(&session).unwrap();
+        let s = self.sessions.get_mut(&session).expect("after_key 调用前已确认会话存在");
         s.last_ui = ui.clone();
         s.last_covered = covered;
         s.gen += 1;
         s.corr.clear(); // 输入变了,旧的纠错作废
+        if let Some(t) = commit.as_deref() {
+            note_chars(s, t); // 上屏后,应用里光标前就是这个词的最后一个字
+        }
         let cmd = match (&ui, s.pos) {
             (Some(u), Some((x, y, h))) => {
                 self.shown_by = Some(session);
@@ -272,17 +358,37 @@ impl<E: Engine> Core<E> {
             s.pos = None;
             s.gen += 1;
             s.corr.clear();
+            note_chars(s, &text);
         }
         (Response::Key { eat: true, commit: Some(text), ui: None }, self.hide(session))
+    }
+
+    /// 组词中按标点:先让引擎把候选上屏(等价于按空格),再把标点按原样接在后面一起交上去。
+    /// 这样不会在引擎里留下一个"只有标点"的组词段,也就不需要退格去删它。
+    fn commit_with_punct(&mut self, session: u32, c: char) -> (Response, Option<UiCmd>) {
+        let sid = self.sessions[&session].engine_sid.expect("会话建立时已创建引擎会话");
+        self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").process_key(sid, 0x20, 0); // 空格就是"上屏"键,和用户自己按空格走同一条路
+        let (resp, cmd) = self.after_key(session, true);
+        match resp {
+            Response::Key { eat, commit, ui } => {
+                // 上屏的文字后面接原样标点;没有候选时(比如只组着一个标点段)commit 为空,就只上屏标点
+                let mut text = commit.unwrap_or_default();
+                text.push(c);
+                (Response::Key { eat, commit: Some(text), ui }, cmd)
+            }
+            other => (other, cmd),
+        }
     }
 
     pub fn handle(&mut self, req: Request) -> (Response, Option<UiCmd>) {
         match req {
             Request::Hello { version: _, pid: _, exe } => {
-                // 版本协商策略:服务端总是回自己的版本,双方都按较小的那个说话(目前只有 v1)
+                // 版本:服务端回自己的版本号,tip 只把它记进日志(目前只有 v1,不做降级/协商)。
+                // 将来要支持双版本时在这里比较,并按较小的版本说话。
                 let id = self.next_id;
                 self.next_id += 1;
-                self.sessions.insert(id, Sess { engine_sid: None, exe, last_ui: None, last_covered: false, pos: None, gen: 0, corr: Vec::new() });
+                self.sessions.insert(id, Sess { engine_sid: None, exe, last_ui: None, last_covered: false, pos: None, gen: 0, corr: Vec::new(), app_chars: Vec::new() });
+                crate::log::log(&format!("会话 {id} ← {}", self.sessions[&id].exe));
                 // 在 Hello 里就建好引擎会话:接万象后新建会话要 ~550ms,不能留到第一个键的路径上。
                 // tip 在后台线程里等 Hello 应答,这点耗时用户感觉不到。引擎没就绪时留到第一个键(此时键本来就放行)。
                 if self.engine.is_some() {
@@ -292,11 +398,15 @@ impl<E: Engine> Core<E> {
             }
             Request::Key { session, vk, ch, mods } => {
                 if !self.sessions.contains_key(&session) {
-                    return (Response::Err("未知会话".into()), None);
+                    return (Response::NoSession, None);
                 }
                 // 纠错候选排在当前页候选之后,标号接着往下数(页里 6 个,纠错就是 7、8)。按对应数字键直接选它。
-                if let Some(text) = self.take_correction_by_digit(session, ch, mods) {
-                    return self.commit_correction(session, text);
+                // 只认按下:现在每个键的抬起都送,数字的抬起不能当成"选纠错"。
+                let release = mods & proto::MOD_RELEASE != 0;
+                if !release {
+                    if let Some(text) = self.take_correction_by_digit(session, ch, mods) {
+                        return self.commit_correction(session, text);
+                    }
                 }
                 let Some((keysym, mask)) = map_key(vk, ch, mods) else {
                     return (Response::Key { eat: false, commit: None, ui: None }, None);
@@ -304,21 +414,100 @@ impl<E: Engine> Core<E> {
                 if self.engine_sid(session).is_none() {
                     return (Response::Key { eat: false, commit: None, ui: None }, None);
                 }
-                let sid = self.sessions[&session].engine_sid.unwrap();
-                let eat = self.engine.as_mut().unwrap().process_key(sid, keysym, mask);
-                self.after_key(session, eat)
+                let sid = self.sessions[&session].engine_sid.expect("会话建立时已创建引擎会话");
+                if release {
+                    // 抬起:交给引擎(万象用"任意键的抬起"复位退格限制等内部状态),但抬起不是一次输入:
+                    // 不推进 gen(否则异步纠错每次都被作废),也不重画候选窗。
+                    let eng = self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)");
+                    let eat = eng.process_key(sid, keysym, mask);
+                    let commit = eng.take_commit(sid); // Shift 单击切英文时会把预编辑上屏
+                    let snap = eng.snapshot(sid);
+                    let covered = snap.as_ref().map(|s| s.covered).unwrap_or(false);
+                    let ui = snap.map(to_ui);
+                    if let Some(s) = self.sessions.get_mut(&session) {
+                        s.last_ui = ui.clone();
+                        s.last_covered = covered;
+                    }
+                    return (Response::Key { eat, commit, ui }, None);
+                }
+                let composing = !self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").raw_input(sid).is_empty();
+                // 标点策略见 `policy::punct_action`(纯函数,单测覆盖各分支)
+                let mut engine_punct = false;
+                if let Some(c) = punct_char(ch, mods) {
+                    let ascii_mode = if !composing && self.punct == PunctMode::Auto {
+                        self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").get_option(sid, "ascii_mode")
+                    } else {
+                        false
+                    };
+                    let last = self.sessions.get(&session).and_then(|s| s.app_chars.last().copied());
+                    if crate::policy::punct_action(self.punct, composing, ascii_mode, last) == crate::policy::PunctAction::Literal {
+                        if !composing {
+                            // 应用自己插入这个字符,引擎完全不参与
+                            if let Some(s) = self.sessions.get_mut(&session) {
+                                note_chars(s, &c.to_string());
+                            }
+                            return (Response::Key { eat: false, commit: None, ui: None }, None);
+                        }
+                        return self.commit_with_punct(session, c);
+                    }
+                    engine_punct = !composing;
+                }
+                // 引擎里没有输入时,退格必须交给应用。万象的"退格限制"会在"上一次退格刚把输入删到空"
+                // 之后吞掉下一个退格,而它靠退格的抬起事件复位。虽然现在每个抬起都送了(小狼毫的做法),
+                // 也不该把这件事的成败押在抬起一定送达上:输入为空时退格本来就没有属于输入法的工作。
+                if keysym == 0xff08 && !composing {
+                    if let Some(s) = self.sessions.get_mut(&session) {
+                        s.app_chars.pop(); // 退格删掉的就是刚才记下的最后一个字
+                    }
+                    return (Response::Key { eat: false, commit: None, ui: None }, None);
+                }
+                let eat = self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").process_key(sid, keysym, mask);
+                let (resp, cmd) = self.after_key(session, eat);
+                // auto 模式下交给引擎的标点:如果引擎又开了一个"只有这个标点、没有候选"的组词段,
+                // 那是它按**提交历史**里的数字猜出来的数字分隔符(删掉数字之后历史还留着,就会误判)。
+                // 这种段没有意义、在部分应用里还看不见,撤掉它,按半角原样上屏。
+                if engine_punct && self.punct == PunctMode::Auto {
+                    if let Response::Key { ui: Some(u), commit: None, .. } = &resp {
+                        if u.cands.is_empty() && punct_char(ch, mods).map(|c| u.preedit == c.to_string()).unwrap_or(false) {
+                            if let Some(e) = self.engine.as_mut() {
+                                e.clear(sid);
+                            }
+                            if let Some(s) = self.sessions.get_mut(&session) {
+                                s.last_ui = None;
+                                s.pos = None;
+                                s.gen += 1;
+                                s.corr.clear();
+                                if let Some(c) = punct_char(ch, mods) {
+                                    note_chars(s, &c.to_string());
+                                }
+                            }
+                            return (Response::Key { eat: false, commit: None, ui: None }, self.hide(session));
+                        }
+                    }
+                }
+                // 没被吃掉的可打印键是应用自己插进去的:记下光标前最后一个字符
+                if !eat {
+                    if let Some(s) = self.sessions.get_mut(&session) {
+                        match char::from_u32(ch) {
+                            Some(c) if !c.is_control() => note_chars(s, &c.to_string()),
+                            // 方向键、Delete 之类:应用里的光标位置变了,我们不知道它前面是什么
+                            _ => s.app_chars.clear(),
+                        }
+                    }
+                }
+                (resp, cmd)
             }
             Request::Select { session, index } => {
                 if self.engine_sid(session).is_none() {
                     return (Response::Err("引擎未就绪".into()), None);
                 }
-                let sid = self.sessions[&session].engine_sid.unwrap();
-                let ok = self.engine.as_mut().unwrap().select_on_page(sid, index as usize);
+                let sid = self.sessions[&session].engine_sid.expect("会话建立时已创建引擎会话");
+                let ok = self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").select_on_page(sid, index as usize);
                 self.after_key(session, ok)
             }
             Request::Pos { session, visible, x, y, h } => {
                 let Some(s) = self.sessions.get_mut(&session) else {
-                    return (Response::Err("未知会话".into()), None);
+                    return (Response::NoSession, None);
                 };
                 if !visible {
                     s.pos = None; // 应用自己画候选,我们不画
@@ -344,6 +533,7 @@ impl<E: Engine> Core<E> {
                         s.pos = None;
                         s.gen += 1;
                         s.corr.clear();
+                        s.app_chars.clear(); // 失焦后不知道应用里光标前是什么
                     }
                     return (Response::Ok, self.hide(session));
                 }
@@ -360,12 +550,38 @@ impl<E: Engine> Core<E> {
                     s.pos = None;
                     s.gen += 1;
                     s.corr.clear();
+                    s.app_chars.clear();
                 }
                 (Response::Ok, self.hide(session))
             }
+            Request::GetStatus { session } => {
+                let Some(sid) = self.engine_sid(session) else { return (Response::Err("引擎未就绪".into()), None) };
+                let st = read_status(self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)"), sid, &self.schema);
+                (Response::Status(st), None)
+            }
+            Request::Toggle { session, what } => {
+                let Some(sid) = self.engine_sid(session) else { return (Response::Err("引擎未就绪".into()), None) };
+                let eng = self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)");
+                // 切换前清掉正在组词的内容:模式一变,残留的预编辑/候选已经没有意义(tip 收到后会取消应用里的 composition)
+                eng.clear(sid);
+                let cur = read_status(eng, sid, &self.schema);
+                match what {
+                    TOGGLE_ASCII => eng.set_option(sid, "ascii_mode", !cur.ascii),
+                    TOGGLE_TRADITIONAL => set_traditional(eng, sid, &self.schema, !cur.traditional),
+                    _ => {}
+                }
+                let st = read_status(eng, sid, &self.schema);
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.last_ui = None;
+                    s.pos = None;
+                    s.gen += 1;
+                    s.corr.clear();
+                }
+                (Response::Status(st), self.hide(session))
+            }
             Request::Poll { session } => match self.sessions.get(&session) {
                 Some(s) => (Response::Key { eat: false, commit: None, ui: Self::full_ui(s) }, None),
-                None => (Response::Err("未知会话".into()), None),
+                None => (Response::NoSession, None),
             },
             Request::Bye { session } => {
                 let cmd = self.hide(session);
@@ -386,6 +602,8 @@ mod tests {
     use engine::Cand;
 
     /// 假引擎:字母追加到缓冲;空格把缓冲换成"字"×长度上屏;Esc 清空;数字键选候选。
+    /// 退格:有输入就删一个;输入已空时**返回 true(吞掉)**——模拟万象的"退格限制",
+    /// 用来证明 server 不依赖引擎在这件事上的行为。
     #[derive(Default)]
     struct Mock {
         buf: HashMap<usize, String>,
@@ -393,6 +611,9 @@ mod tests {
         next: usize,
         schema: Option<String>,
         destroyed: Vec<usize>,
+        opts: HashMap<(usize, String), bool>,
+        /// 引擎实际收到的每个 keysym(验证哪些键"没进引擎")。
+        log: Vec<i32>,
     }
     impl Engine for Mock {
         fn create_session(&mut self) -> Option<usize> {
@@ -403,6 +624,11 @@ mod tests {
             self.destroyed.push(sid);
         }
         fn process_key(&mut self, sid: usize, keysym: i32, _mask: i32) -> bool {
+            self.log.push(keysym);
+            if keysym == 0xff08 {
+                let b = self.buf.entry(sid).or_default();
+                return if b.is_empty() { true } else { b.pop(); true };
+            }
             let b = self.buf.entry(sid).or_default();
             match keysym {
                 0x61..=0x7a => {
@@ -458,6 +684,12 @@ mod tests {
         }
         fn raw_input(&mut self, sid: usize) -> String {
             self.buf.get(&sid).cloned().unwrap_or_default()
+        }
+        fn get_option(&mut self, sid: usize, name: &str) -> bool {
+            self.opts.get(&(sid, name.to_string())).copied().unwrap_or(false)
+        }
+        fn set_option(&mut self, sid: usize, name: &str, value: bool) {
+            self.opts.insert((sid, name.to_string()), value);
         }
     }
 
@@ -564,7 +796,8 @@ mod tests {
     fn unknown_session_and_unmapped_key() {
         let mut c: Core<Mock> = Core::new("s");
         c.set_engine(Mock::default());
-        assert!(matches!(c.handle(Request::Key { session: 99, vk: 0x41, ch: 97, mods: 0 }).0, Response::Err(_)));
+        // 会话不存在:明确告诉 tip"会话已失效",它才知道要断开重连(而不是静默放行所有键)
+        assert_eq!(c.handle(Request::Key { session: 99, vk: 0x41, ch: 97, mods: 0 }).0, Response::NoSession);
         let s = hello(&mut c);
         // 左 Win 键不交给引擎
         assert_eq!(c.handle(Request::Key { session: s, vk: 0x5B, ch: 0, mods: 0 }).0, Response::Key { eat: false, commit: None, ui: None });
@@ -589,7 +822,7 @@ mod tests {
         assert!(c.wants_spare());
         c.make_spare();
         assert!(!c.wants_spare());
-        let s = hello(&mut c);
+        let _s = hello(&mut c); // Hello 只为领用备用会话,会话号本身不用
         assert!(c.wants_spare(), "Hello 时就领用了备用会话,要补");
         c.make_spare();
         assert_eq!(c.engine.as_ref().unwrap().schema.as_deref(), Some("luna"));
@@ -699,14 +932,75 @@ mod tests {
     fn probe_session_is_independent_of_the_users_session() {
         let (mut c, s) = core_with_words();
         type_str(&mut c, s, "ni");
-        assert_eq!(c.probe_query("nihao").as_deref(), Some("候选一"));
+        assert_eq!(c.probe_query("nihao", &|| false).as_deref(), Some("候选一"));
         // 探测不影响用户正在输入的会话
         let job = c.correction_job(s).unwrap();
         assert_eq!(job.input, "ni");
         // 没有探测会话时查不出东西
         let mut c2: Core<Mock> = Core::new("s");
         c2.set_engine(Mock::default());
-        assert_eq!(c2.probe_query("nihao"), None);
+        assert_eq!(c2.probe_query("nihao", &|| false), None);
+    }
+
+    fn status_of(c: &mut Core<Mock>, s: u32) -> Status {
+        match c.handle(Request::GetStatus { session: s }).0 {
+            Response::Status(st) => st,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    #[test]
+    fn status_defaults_and_toggle_ascii() {
+        let mut c: Core<Mock> = Core::new("wanxiang");
+        c.set_engine(Mock::default());
+        let s = hello(&mut c);
+        assert_eq!(status_of(&mut c, s), Status { ascii: false, traditional: false });
+        let (r, _) = c.handle(Request::Toggle { session: s, what: TOGGLE_ASCII });
+        assert_eq!(r, Response::Status(Status { ascii: true, traditional: false }));
+        let (r, _) = c.handle(Request::Toggle { session: s, what: TOGGLE_ASCII });
+        assert_eq!(r, Response::Status(Status { ascii: false, traditional: false }));
+    }
+
+    #[test]
+    fn toggle_traditional_wanxiang_sets_the_radio_group() {
+        let mut c: Core<Mock> = Core::new("wanxiang");
+        c.set_engine(Mock::default());
+        let s = hello(&mut c);
+        let (r, _) = c.handle(Request::Toggle { session: s, what: TOGGLE_TRADITIONAL });
+        assert_eq!(r, Response::Status(Status { ascii: false, traditional: true }));
+        let sid = c.sessions[&s].engine_sid.unwrap();
+        let eng = c.engine.as_mut().unwrap();
+        assert!(eng.get_option(sid, "s2t") && !eng.get_option(sid, "s2s") && !eng.get_option(sid, "s2hk") && !eng.get_option(sid, "s2tw"));
+        // 已经是港繁/臺繁时,切换回简体要把它们都关掉
+        eng.set_option(sid, "s2t", false);
+        eng.set_option(sid, "s2hk", true);
+        assert!(status_of(&mut c, s).traditional);
+        let (r, _) = c.handle(Request::Toggle { session: s, what: TOGGLE_TRADITIONAL });
+        assert_eq!(r, Response::Status(Status { ascii: false, traditional: false }));
+        let eng = c.engine.as_mut().unwrap();
+        assert!(eng.get_option(sid, "s2s") && !eng.get_option(sid, "s2hk"));
+    }
+
+    #[test]
+    fn toggle_traditional_luna_uses_zh_simp() {
+        let mut c: Core<Mock> = Core::new("luna_pinyin_simp");
+        c.set_engine(Mock::default());
+        let s = hello(&mut c);
+        // Mock 里 zh_simp 默认 false → 对朙月拼音就是"繁体"状态(真实方案的 reset 是 1,由引擎初始化;这里只测读写)
+        assert!(status_of(&mut c, s).traditional);
+        let (r, _) = c.handle(Request::Toggle { session: s, what: TOGGLE_TRADITIONAL });
+        assert_eq!(r, Response::Status(Status { ascii: false, traditional: false }));
+    }
+
+    #[test]
+    fn toggle_clears_the_composition_and_hides_the_window() {
+        let (mut c, s) = core_with_words();
+        type_str(&mut c, s, "nihap");
+        c.handle(Request::Pos { session: s, visible: true, x: 1, y: 1, h: 1 });
+        let (_, cmd) = c.handle(Request::Toggle { session: s, what: TOGGLE_ASCII });
+        assert_eq!(cmd, Some(UiCmd::Hide));
+        let (r, _) = c.handle(Request::Poll { session: s });
+        assert!(matches!(r, Response::Key { ui: None, .. }), "切换模式后不该残留组词");
     }
 
     #[test]
@@ -718,5 +1012,164 @@ mod tests {
         let (r, cmd) = c.handle(Request::Select { session: s, index: 1 });
         assert_eq!(r, Response::Key { eat: true, commit: Some("选1".into()), ui: None });
         assert_eq!(cmd, None); // 此前没显示过
+    }
+
+    fn key_raw(c: &mut Core<Mock>, session: u32, vk: u32, ch: char, mods: u8) -> Response {
+        c.handle(Request::Key { session, vk, ch: ch as u32, mods }).0
+    }
+
+    fn bs(c: &mut Core<Mock>, session: u32, release: bool) -> Response {
+        key_raw(c, session, 0x08, '\u{8}', if release { proto::MOD_RELEASE } else { 0 })
+    }
+
+    fn punct(c: &mut Core<Mock>, session: u32, ch: char) -> Response {
+        let vk = match ch {
+            '.' => 0xBE,
+            ',' => 0xBC,
+            '/' => 0xBF,
+            '`' => 0xC0,
+            _ => ch.to_ascii_uppercase() as u32,
+        };
+        key_raw(c, session, vk, ch, 0)
+    }
+
+    #[test]
+    fn empty_input_backspace_is_never_eaten() {
+        let mut c: Core<Mock> = Core::new("s");
+        c.set_engine(Mock::default());
+        let s = hello(&mut c);
+        assert!(matches!(key(&mut c, s, 'a').0, Response::Key { eat: true, .. }));
+        // 第一次退格删掉唯一的输入:引擎处理(和用户按退格的直觉一致)
+        assert!(matches!(bs(&mut c, s, false), Response::Key { eat: true, .. }));
+        // 输入已空:引擎的"退格限制"会吞掉这个键(返回 true),server 必须直接放行给应用。
+        // 否则就是用户实测的"已上屏的字删不掉",而且会一直删不掉。
+        let before = c.engine.as_ref().unwrap().log.len();
+        assert_eq!(bs(&mut c, s, false), Response::Key { eat: false, commit: None, ui: None });
+        assert_eq!(c.engine.as_ref().unwrap().log.len(), before, "输入为空时不该再打扰引擎");
+        // 抬起照旧送进引擎:它用抬起事件复位"退格限制"的内部状态
+        let before = c.engine.as_ref().unwrap().log.len();
+        bs(&mut c, s, true);
+        assert_eq!(c.engine.as_ref().unwrap().log.len(), before + 1);
+    }
+
+    #[test]
+    fn auto_punct_after_a_number_stays_half_width() {
+        let mut c: Core<Mock> = Core::new("s");
+        c.set_engine(Mock::default());
+        let s = hello(&mut c);
+        // IP 地址:数字交给应用,随后紧挨着的 . 也必须原样交给应用。
+        // 核心回归:librime 会按"提交历史里上一个字是数字"把 . 当成数字分隔符,
+        // 开一个只有 .、没有候选的组词段(退格会被它吃掉,看起来像"退格没反应")。
+        for ch in ['1', '9', '2'] {
+            key(&mut c, s, ch);
+        }
+        let before = c.engine.as_ref().unwrap().log.len();
+        assert_eq!(punct(&mut c, s, '.'), Response::Key { eat: false, commit: None, ui: None });
+        assert_eq!(c.engine.as_ref().unwrap().log.len(), before, "数字后面的 . 不该进引擎");
+        for ch in "168".chars() {
+            key(&mut c, s, ch);
+        }
+        let before = c.engine.as_ref().unwrap().log.len();
+        assert_eq!(punct(&mut c, s, '.'), Response::Key { eat: false, commit: None, ui: None });
+        assert_eq!(c.engine.as_ref().unwrap().log.len(), before);
+        // 紧挨着的 . , : 同理(小数、时间、千分位)
+        for ch in ['.', ',', ':'] {
+            let mut c: Core<Mock> = Core::new("s");
+            c.set_engine(Mock::default());
+            let s = hello(&mut c);
+            key(&mut c, s, '3');
+            let before = c.engine.as_ref().unwrap().log.len();
+            assert_eq!(punct(&mut c, s, ch), Response::Key { eat: false, commit: None, ui: None }, "{ch}");
+            assert_eq!(c.engine.as_ref().unwrap().log.len(), before, "{ch}");
+        }
+        // 但 . 之后不是数字了,下一个 . 就交回引擎(中文模式 → 。)
+        let mut c: Core<Mock> = Core::new("s");
+        c.set_engine(Mock::default());
+        let s = hello(&mut c);
+        key(&mut c, s, '3');
+        punct(&mut c, s, '.');
+        let before = c.engine.as_ref().unwrap().log.len();
+        punct(&mut c, s, '.');
+        assert_eq!(c.engine.as_ref().unwrap().log.len(), before + 1, "不是数字后面,标点交回引擎");
+        // 修 IP 地址:退格删掉一位之后,下一个点仍然是"数字后面"(记录会跟着退格回退)
+        let mut c: Core<Mock> = Core::new("s");
+        c.set_engine(Mock::default());
+        let s = hello(&mut c);
+        for ch in "192".chars() {
+            key(&mut c, s, ch);
+        }
+        punct(&mut c, s, '.');
+        assert!(matches!(bs(&mut c, s, false), Response::Key { eat: false, .. }), "空输入的退格交给应用");
+        key(&mut c, s, '6');
+        let before = c.engine.as_ref().unwrap().log.len();
+        assert_eq!(punct(&mut c, s, '.'), Response::Key { eat: false, commit: None, ui: None });
+        assert_eq!(c.engine.as_ref().unwrap().log.len(), before, "退格回退到数字后面,. 仍然半角");
+    }
+
+    #[test]
+    fn auto_punct_after_chinese_text_and_in_ascii_mode() {
+        let mut c: Core<Mock> = Core::new("s");
+        c.set_engine(Mock::default());
+        let s = hello(&mut c);
+        // 中文模式、中文上屏之后:标点交给引擎(→ 。，)
+        type_str(&mut c, s, "ni");
+        key(&mut c, s, ' '); // 上屏"字字"
+        let before = c.engine.as_ref().unwrap().log.len();
+        punct(&mut c, s, '.');
+        assert_eq!(c.engine.as_ref().unwrap().log.len(), before + 1, "中文模式的中文标点交给引擎");
+        // Shift(切英文)之后:标点原样交给应用
+        c.handle(Request::Toggle { session: s, what: TOGGLE_ASCII });
+        let before = c.engine.as_ref().unwrap().log.len();
+        assert_eq!(punct(&mut c, s, ','), Response::Key { eat: false, commit: None, ui: None });
+        assert_eq!(c.engine.as_ref().unwrap().log.len(), before, "英文模式标点不进引擎");
+        // 反查前缀 ` 和符号菜单前缀 / 始终留给引擎
+        for ch in ['`', '/'] {
+            let before = c.engine.as_ref().unwrap().log.len();
+            punct(&mut c, s, ch);
+            assert_eq!(c.engine.as_ref().unwrap().log.len(), before + 1, "{ch} 应交给引擎");
+        }
+        // Ctrl+. 交给引擎/应用
+        let before = c.engine.as_ref().unwrap().log.len();
+        key_raw(&mut c, s, 0xBE, '.', proto::MOD_CTRL);
+        assert_eq!(c.engine.as_ref().unwrap().log.len(), before + 1, "Ctrl+. 交给引擎/应用");
+    }
+
+    #[test]
+    fn punct_mode_chinese_always_uses_the_engine() {
+        let mut c: Core<Mock> = Core::new("s");
+        c.set_engine(Mock::default());
+        c.set_punct(PunctMode::Chinese);
+        let s = hello(&mut c);
+        key(&mut c, s, '1'); // 即使数字后面,也交给引擎
+        let before = c.engine.as_ref().unwrap().log.len();
+        punct(&mut c, s, '.');
+        assert_eq!(c.engine.as_ref().unwrap().log.len(), before + 1);
+    }
+
+    #[test]
+    fn punct_mode_ascii_always_stays_half_width() {
+        let mut c: Core<Mock> = Core::new("s");
+        c.set_engine(Mock::default());
+        c.set_punct(PunctMode::Ascii);
+        let s = hello(&mut c);
+        for ch in ['.', ',', ':', '!', '?', '(', ')', '"', '\'', '-', '_', '=', '\\'] {
+            let before = c.engine.as_ref().unwrap().log.len();
+            assert_eq!(punct(&mut c, s, ch), Response::Key { eat: false, commit: None, ui: None }, "{ch}");
+            assert_eq!(c.engine.as_ref().unwrap().log.len(), before, "{ch} 不该进引擎");
+        }
+    }
+
+    #[test]
+    fn ascii_punct_with_composition_commits_the_candidate_first() {
+        let mut c: Core<Mock> = Core::new("s");
+        c.set_engine(Mock::default());
+        c.set_punct(PunctMode::Ascii);
+        let s = hello(&mut c);
+        type_str(&mut c, s, "ni");
+        let (r, _) = c.handle(Request::Key { session: s, vk: 0xBE, ch: '.' as u32, mods: 0 });
+        assert_eq!(r, Response::Key { eat: true, commit: Some("字字.".into()), ui: None });
+        // 引擎里不留"只有标点"的组词段,所以不存在需要退格去删的隐形预编辑
+        let (r, _) = c.handle(Request::Poll { session: s });
+        assert!(matches!(r, Response::Key { ui: None, .. }), "{r:?}");
     }
 }

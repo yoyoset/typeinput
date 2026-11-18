@@ -106,6 +106,8 @@ type FnSelSchema = unsafe extern "C" fn(usize, *const c_char) -> c_int;
 type FnSelCand = unsafe extern "C" fn(usize, usize) -> c_int;
 type FnVersion = unsafe extern "C" fn() -> *const c_char;
 type FnGetInput = unsafe extern "C" fn(usize) -> *const c_char;
+type FnGetOption = unsafe extern "C" fn(usize, *const c_char) -> c_int;
+type FnSetOption = unsafe extern "C" fn(usize, *const c_char, c_int);
 
 pub struct RimeEngine {
     // 保持 traits 里 CString 存活:librime 可能在 initialize 之后继续引用这些指针
@@ -123,6 +125,8 @@ pub struct RimeEngine {
     f_sel_cand_page: FnSelCand,
     f_sel_schema: FnSelSchema,
     f_get_input: FnGetInput,
+    f_get_option: FnGetOption,
+    f_set_option: FnSetOption,
     pub version: String,
 }
 
@@ -244,6 +248,8 @@ impl RimeEngine {
                 f_sel_cand_page: f!("select_candidate_on_current_page", FnSelCand),
                 f_sel_schema: f!("select_schema", FnSelSchema),
                 f_get_input: f!("get_input", FnGetInput),
+                f_get_option: f!("get_option", FnGetOption),
+                f_set_option: f!("set_option", FnSetOption),
                 version,
             })
         }
@@ -323,6 +329,16 @@ impl Engine for RimeEngine {
 
     fn select_on_page(&mut self, sid: SessionId, index: usize) -> bool {
         unsafe { (self.f_sel_cand_page)(sid, index) != 0 }
+    }
+
+    fn get_option(&mut self, sid: SessionId, name: &str) -> bool {
+        let c = cstr(name);
+        unsafe { (self.f_get_option)(sid, c.as_ptr()) != 0 }
+    }
+
+    fn set_option(&mut self, sid: SessionId, name: &str, value: bool) {
+        let c = cstr(name);
+        unsafe { (self.f_set_option)(sid, c.as_ptr(), value as c_int) }
     }
 
     fn raw_input(&mut self, sid: SessionId) -> String {

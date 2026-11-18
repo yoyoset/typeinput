@@ -39,6 +39,22 @@ pub enum Request {
     /// 取当前应显示的内容(含异步算出来的纠错候选)。服务端没有主动推送通道时,前端用它拉取:
     /// 测试用它验证异步结果;游戏这类 UILess 应用靠它(定时拉取)才能显示稍后才算出的纠错候选。
     Poll { session: u32 },
+    /// 取输入状态(中/英、简/繁),给语言栏图标用。
+    GetStatus { session: u32 },
+    /// 切换一个状态位:`TOGGLE_ASCII` 或 `TOGGLE_TRADITIONAL`。应答是切换后的 `Response::Status`。
+    Toggle { session: u32, what: u8 },
+}
+
+pub const TOGGLE_ASCII: u8 = 1;
+pub const TOGGLE_TRADITIONAL: u8 = 2;
+
+/// 输入状态。新增的消息类型,老版本 tip 不会发也不认识——协议向后兼容(老 tip 收到 Unknown 只会降级)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Status {
+    /// true = 英文(直通)模式。
+    pub ascii: bool,
+    /// true = 繁体输出(通繁/港繁/臺繁任一)。
+    pub traditional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -67,6 +83,10 @@ pub enum Response {
     Err(String),
     /// 收到不认识的请求类型(对端版本更新)。
     Unknown(u8),
+    Status(Status),
+    /// 这个会话在 server 端不存在了(比如 server 重启过、会话被清理)。tip 收到后应断开重连。
+    /// 新增消息类型:老 tip 不认识会当成 `Unknown`,无害。
+    NoSession,
 }
 
 // ---------- 编码 ----------
@@ -172,6 +192,15 @@ pub fn encode_request(r: &Request) -> Vec<u8> {
             w.u8(8);
             w.u32(*session);
         }
+        Request::GetStatus { session } => {
+            w.u8(9);
+            w.u32(*session);
+        }
+        Request::Toggle { session, what } => {
+            w.u8(10);
+            w.u32(*session);
+            w.u8(*what);
+        }
     }
     w.0
 }
@@ -191,6 +220,8 @@ pub fn decode_request(buf: &[u8]) -> Result<Request, Result<u8, DecodeError>> {
             6 => Request::Pos { session: r.u32()?, visible: r.bool()?, x: r.i32()?, y: r.i32()?, h: r.i32()? },
             7 => Request::Bye { session: r.u32()? },
             8 => Request::Poll { session: r.u32()? },
+            9 => Request::GetStatus { session: r.u32()? },
+            10 => Request::Toggle { session: r.u32()?, what: r.u8()? },
             _ => return Ok(None),
         }))
     })();
@@ -263,6 +294,12 @@ pub fn encode_response(r: &Response) -> Vec<u8> {
             w.u8(5);
             w.u8(*t);
         }
+        Response::Status(s) => {
+            w.u8(6);
+            w.bool(s.ascii);
+            w.bool(s.traditional);
+        }
+        Response::NoSession => w.u8(7),
     }
     w.0
 }
@@ -280,6 +317,8 @@ pub fn decode_response(buf: &[u8]) -> D<Response> {
         3 => Response::Ok,
         4 => Response::Err(r.str()?),
         5 => Response::Unknown(r.u8()?),
+        6 => Response::Status(Status { ascii: r.bool()?, traditional: r.bool()? }),
+        7 => Response::NoSession,
         // 对端比我们新、回了我们不认识的类型:当作 Unknown 而不是协议错误
         t => Response::Unknown(t),
     })
@@ -327,6 +366,8 @@ mod tests {
         rt_req(Request::Pos { session: 1, visible: true, x: -100, y: 2000, h: 18 });
         rt_req(Request::Bye { session: 9 });
         rt_req(Request::Poll { session: 4 });
+        rt_req(Request::GetStatus { session: 5 });
+        rt_req(Request::Toggle { session: 6, what: TOGGLE_TRADITIONAL });
     }
 
     #[test]
@@ -349,6 +390,9 @@ mod tests {
             Response::Ok,
             Response::Err("引擎未就绪".into()),
             Response::Unknown(99),
+            Response::Status(Status { ascii: true, traditional: false }),
+            Response::Status(Status { ascii: false, traditional: true }),
+            Response::NoSession,
         ] {
             assert_eq!(decode_response(&encode_response(&r)), Ok(r));
         }

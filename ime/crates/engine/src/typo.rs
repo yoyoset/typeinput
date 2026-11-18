@@ -4,9 +4,10 @@
 //! 做法(数字来自 tools/typo_explore.py + typo_policy.py,240 条合成错打 + 240 条正确输入,真实 librime):
 //!   1. 对输入做**一次编辑**:相邻颠倒、替换成键盘相邻键、删一个字母、补一个字母;
 //!   2. **音节剪枝**:变体必须能完整切成合法拼音音节,否则丢掉(微秒级,把几百个变体砍到几十个);
-//!   3. 用引擎打分:调用方对每个变体取引擎首选 `lookup(变体)`,本模块按词频比较"纠正词"和"原首选":
-//!        score(纠正词) = log10(权重+1) − λ·编辑代价,  s0 = log10(原首选权重+1)
-//!        提议条件: score > s0 + margin
+//!   3. 用引擎打分:对每个变体取引擎首选 `lookup(变体)`,按词频比较"纠正词"和"原首选"。
+//!
+//!   打分:score(纠正词) = log10(权重+1) − λ·编辑代价,s0 = log10(原首选权重+1);提议条件 score > s0 + margin。
+//!
 //!   实测:基线首选正确率 9%;λ=1、margin=0、取前 2 个提议 → 85%~88% 的错打能被找回,
 //!   正确输入上多出提议的只有 3%(提议是**追加**候选,不替换用户输入,所以这 3% 只是多一两个候选)。
 //!
@@ -36,7 +37,7 @@ pub fn neighbors(c: char) -> Vec<char> {
     let mut out = Vec::new();
     for (r2, row) in QWERTY.iter().enumerate() {
         for (c2, o) in row.chars().enumerate() {
-            let (dr, dc) = ((r as i32 - r2 as i32).abs(), (col - c2 as i32).abs());
+            let (dr, dc) = ((r - r2 as i32).abs(), (col - c2 as i32).abs());
             if o != c && dr <= 1 && dc <= 1 {
                 out.push(o);
             }
@@ -210,6 +211,11 @@ pub fn propose(
     if n < p.min_len || n > p.max_len || !input.bytes().all(|c| c.is_ascii_lowercase()) || words.is_empty() {
         return Vec::new();
     }
+    // 单个合法音节(jiu、shi、hui……)没有上下文可判断:评测只覆盖 2~4 字的词,单字又不在词频表里(首选权重记 0,
+    // 任何词都能"赢"),实际使用中就出现了对正确输入追加"嫉妒/机遇"这类噪声。单音节一律不纠。
+    if is_syllable(input) {
+        return Vec::new();
+    }
     let s0 = lg(existing.iter().map(|t| words.weight(t)).max().unwrap_or(0));
     // 上界剪枝:连词表里权重最大的词、按最小代价算,都赢不了原首选,就一次引擎都不用查
     // (正确输入的首选通常是常见词,这条让绝大多数正确输入零开销)
@@ -352,6 +358,19 @@ mod tests {
         let mut lookup = fake(&[("nihaa", "输入法")]);
         let ps = propose("nihao", &["你好".to_string()], &words, &Params::default(), &mut lookup, &|| false);
         assert!(ps.is_empty(), "{ps:?}");
+    }
+
+    #[test]
+    fn single_syllable_input_is_never_corrected() {
+        // 回归:真实使用里 jiu(首选"就")被追加了"嫉妒、机遇",shi/hui/zai 同理
+        let words = table();
+        let mut never = |_: &str| -> Option<String> { panic!("单音节不该查询引擎") };
+        for input in ["jiu", "shi", "hui", "zai", "zhuang", "wo"] {
+            assert!(propose(input, &["就".to_string()], &words, &Params::default(), &mut never, &|| false).is_empty(), "{input}");
+        }
+        // 两个音节的就照常处理
+        let mut lookup = fake(&[("nihao", "你好")]);
+        assert!(!propose("nihap", &[], &words, &Params::default(), &mut lookup, &|| false).is_empty());
     }
 
     #[test]

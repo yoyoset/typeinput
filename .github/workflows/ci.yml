@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: ime
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ime
+
+      # 零警告是硬门槛(以前 clippy 是红的:导出函数裸解引用 + 一批文档缩进)
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # 没有小狼毫/万象时,依赖真引擎的用例会"跳过";所以 CI 至少保证单测 + 真 TSF 无关的部分。
+      # 真引擎 e2e 在自托管 runner 上跑:设 TYPEINPUT_REQUIRE_E2E=1(缺环境时直接失败,不再假绿)
+      # 和 TYPEINPUT_E2E_WANXIANG_DIR 后执行同一条命令。
+      - name: unit tests
+        run: cargo test --workspace
+
+      - name: release build
+        run: cargo build --release

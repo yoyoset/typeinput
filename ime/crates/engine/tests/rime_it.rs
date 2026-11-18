@@ -20,7 +20,10 @@ fn type_str(e: &mut RimeEngine, sid: usize, s: &str) {
 fn fresh_user_dir_deploys_and_types_nihao() {
     let dll = PathBuf::from(WEASEL).join("rime.dll");
     if !dll.exists() {
-        eprintln!("跳过:没有 {}", dll.display());
+        if std::env::var_os("TYPEINPUT_REQUIRE_E2E").is_some() {
+            panic!("TYPEINPUT_REQUIRE_E2E=1 but {} is missing", dll.display());
+        }
+        eprintln!("skip: {} is missing", dll.display());
         return;
     }
     let user = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rime_user_fresh");

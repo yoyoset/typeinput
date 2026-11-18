@@ -25,7 +25,7 @@
    **`score > s0 + margin` 才提议**;取前 `k` 个,**追加**在当前页候选之后(注释"纠错"),不替换用户的输入。
    参数 λ=1.0、margin=0、k=2。
 
-纯函数部分(变体生成、音节切分、词频表、提议打分)在 `ime/crates/engine/src/typo.rs`,22 个单测。
+纯函数部分(变体生成、音节切分、词频表、提议打分)在 `ime/crates/engine/src/typo.rs`,13 个单测。
 
 ## 3. 参数是扫出来的,不是拍的
 
@@ -62,8 +62,9 @@
 **用户又按键立刻放弃**(`KEY_SEQ` 在拿锁之前递增,所以键还在排队时就让出)。整个过程实测 ~0.1~0.7 s。
 结果按会话的 `gen` 校验,过期的丢弃。数字键选纠错候选:标号接在当前页之后(页里 6 个,纠错就是 7、8)。
 
-测试:`server` 的 core 单测(mock 引擎,17 个);端到端 `ime/crates/server/tests/typo_e2e.rs`(真实 server + 万象):
-设置 `TYPEINPUT_E2E_WANXIANG_DIR=<已叠层的万象用户目录副本>` 才运行。
+测试:`server` 的 core 单测(mock 引擎,含纠错的全部策略分支);端到端 `ime/crates/server/tests/typo_e2e.rs`(真实 server + 万象):
+设置 `TYPEINPUT_E2E_WANXIANG_DIR=<已叠层的万象用户目录副本>` 才运行;CI 里再设 `TYPEINPUT_REQUIRE_E2E=1`
+让"缺环境"变成失败而不是静默跳过。
 
 ## 6. 限制(显式列出)
 
