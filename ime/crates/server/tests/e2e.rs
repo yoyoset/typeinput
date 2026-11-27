@@ -31,11 +31,17 @@ fn type_nihao_through_real_server() {
         return;
     }
     let user = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rime_user_e2e");
+    let state = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("state_e2e_{}.txt", std::process::id()));
+    let rank = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rank_e2e_{}.tsv", std::process::id()));
+    let _ = std::fs::remove_file(&state);
+    let _ = std::fs::remove_file(&rank);
     let instance = format!("-e2e{}", std::process::id());
     let child = Command::new(env!("CARGO_BIN_EXE_typeinput-server"))
         .env("TYPEINPUT_INSTANCE", &instance)
         .env("TYPEINPUT_USER_DIR", &user)
         .env("TYPEINPUT_SCHEMA", "luna_pinyin_simp")
+        .env("TYPEINPUT_STATE_FILE", &state)
+        .env("TYPEINPUT_RANK_FILE", &rank)
         .spawn()
         .expect("启动 server");
     let _g = Guard(child);

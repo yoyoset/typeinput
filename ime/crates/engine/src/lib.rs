@@ -41,6 +41,14 @@ pub trait Engine {
     fn clear(&mut self, sid: SessionId);
     /// 选当前页第 index 个候选(0 起)。
     fn select_on_page(&mut self, sid: SessionId, index: usize) -> bool;
+    /// 按全局序号选候选(0 起,不限当前页)。用于服务端候选重排后映射回引擎选词。
+    fn select_candidate(&mut self, sid: SessionId, index: usize) -> bool {
+        self.select_on_page(sid, index)
+    }
+    /// 取从全局第 0 个开始的最多 `limit` 个候选(跨页)。用于服务端候选重排。
+    fn candidates(&mut self, sid: SessionId, limit: usize) -> Vec<Cand> {
+        self.snapshot(sid).map(|s| s.cands.into_iter().take(limit).collect()).unwrap_or_default()
+    }
     fn select_schema(&mut self, sid: SessionId, schema: &str) -> bool;
     /// 当前输入的原始按键串(如 `nihap`),没有输入返回空串。
     fn raw_input(&mut self, sid: SessionId) -> String;

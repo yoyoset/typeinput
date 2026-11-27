@@ -2,22 +2,19 @@
 //! UILess 应用(游戏)由 tip 的 `ITfCandidateListUIElement` 把数据交给应用自己画。
 //!
 //! 外观和交互:
-//!   - 字体/字号/主题可配(`cand_font` / `cand_size` / `cand_theme`),主题默认跟随系统深浅色;
-//!   - 圆角、细边框;超长候选按最大宽度截断(带省略号),不会把窗口拉成一条横线;
-//!   - **鼠标点选**:点到某个候选就合成对应的数字键,走和用户按键完全相同的路径
-//!     (引擎选候选 → 上屏),因为候选窗在 server 进程里、真正写进应用的只能是 tip。
-//!     提权应用里 Windows 的 UIPI 会拦下合成输入,这时点击不生效(tip 日志有记录),不影响打字。
-//!
-//! 已知限制(记在 docs/p1-frontend.md):DPI 光标坐标依赖应用的 DPI 感知模式;没有鼠标悬停高亮。
+//!   - 字体/字号/主题可配(`cand_font` / `cand_size` / `cand_theme`),主题默认跟随系统深浅色(通过 WM_SETTINGCHANGE 缓存);
+//!   - Win11 使用 DWM 原生抗锯齿圆角与阴影,Win10 自动降级为圆角裁剪区域;
+//!   - 预编辑行右侧显示翻页状态(`▲`/`▼`),支持鼠标悬停高亮、鼠标滚轮翻页(`-`/`=`)、鼠标点选(合成数字键);
+//!   - 提权应用里 Windows 的 UIPI 会拦下合成输入,这时点击/滚轮不生效(日志有记录),不影响键盘打字。
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use engine::config::{CandStyle, CandTheme};
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -25,9 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::core::UiCmd;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 /// 候选窗最大宽度(96 DPI 逻辑像素)。万象的候选会带注释,不封顶时一条长注释能把窗口拉到屏幕外。
 const MAX_WIDTH: i32 = 520;
-/// 圆角半径(96 DPI 逻辑像素)。
+/// Win10 降级圆角半径(96 DPI 逻辑像素)。
 const RADIUS: i32 = 8;
 
 #[derive(Clone)]
@@ -84,9 +82,14 @@ pub fn spawn(style: CandStyle) -> UiHandle {
 }
 
 static STATE: Mutex<Option<Arc<Mutex<Option<View>>>>> = Mutex::new(None);
-/// 外观配置。启动时写一次,之后只读(改配置要重启 server,和 `punct` 一样)。
+/// 外观配置。启动时写入,设置窗口保存后可通过 `UiHandle::set_style` 热加载。
 static STYLE: Mutex<Option<CandStyle>> = Mutex::new(None);
-/// 上一次绘制时的行布局,鼠标点选按它换算点中的是第几行。
+/// 缓存的系统深浅色状态(启动时读取,收到 WM_SETTINGCHANGE 时刷新,避免每帧读注册表)。
+static SYSTEM_DARK: AtomicBool = AtomicBool::new(false);
+/// Win11 DWM 原生圆角阴影是否成功启用。
+static HAS_DWM_ROUND: AtomicBool = AtomicBool::new(false);
+
+/// 上一次绘制时的行布局,鼠标点选和悬停按它换算第几行。
 #[derive(Clone, Copy)]
 struct Layout {
     pad: i32,
@@ -95,6 +98,17 @@ struct Layout {
     rows: usize,
 }
 static LAYOUT: Mutex<Option<Layout>> = Mutex::new(None);
+
+thread_local! {
+    /// 按 DPI/字体缓存字体度量。
+    static METRICS: std::cell::RefCell<Option<(u32, String, i32, Metrics)>> = const { std::cell::RefCell::new(None) };
+    /// 上一次窗口尺寸(Win10 降级圆角时,尺寸未变不重建 HRGN)。
+    static LAST_SIZE: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
+    /// 当前鼠标悬停的候选行(0 基)。
+    static HOVER_ROW: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// 是否已注册鼠标离开追踪。
+    static TRACKING_LEAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn style() -> CandStyle {
     STYLE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
@@ -114,19 +128,34 @@ struct Colors {
     text: u32,
     preedit: u32,
     highlight: u32,
+    hover: u32,
     border: u32,
 }
 
 fn colors(dark: bool) -> Colors {
     if dark {
-        Colors { bg: 0x002A2A2A, text: 0x00E8E8E8, preedit: 0x00A0A0A0, highlight: 0x009A5A3A, border: 0x00454545 }
+        Colors {
+            bg: 0x00262626,
+            text: 0x00ECECEC,
+            preedit: 0x00A0A0A0,
+            highlight: 0x009A5A3A,
+            hover: 0x00383838,
+            border: 0x00454545,
+        }
     } else {
-        Colors { bg: 0x00F8F8F8, text: 0x00202020, preedit: 0x00606060, highlight: 0x00E8B070, border: 0x00B0B0B0 }
+        Colors {
+            bg: 0x00FAFAFA,
+            text: 0x00202020,
+            preedit: 0x00666666,
+            highlight: 0x00E8B880,
+            hover: 0x00ECECEC,
+            border: 0x00C0C0C0,
+        }
     }
 }
 
 /// 系统是不是深色模式(`设置 → 个性化 → 颜色 → 应用模式`)。读不到就当浅色。
-unsafe fn system_is_dark() -> bool {
+unsafe fn query_system_dark() -> bool {
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let mut light: u32 = 1;
     let mut cb = std::mem::size_of::<u32>() as u32;
@@ -142,12 +171,28 @@ unsafe fn system_is_dark() -> bool {
     r.is_ok() && light == 0
 }
 
+fn refresh_system_dark() {
+    let dark = unsafe { query_system_dark() };
+    SYSTEM_DARK.store(dark, Ordering::Relaxed);
+}
+
 fn use_dark(theme: CandTheme) -> bool {
     match theme {
         CandTheme::Dark => true,
         CandTheme::Light => false,
-        CandTheme::Auto => unsafe { system_is_dark() },
+        CandTheme::Auto => SYSTEM_DARK.load(Ordering::Relaxed),
     }
+}
+
+/// 尝试开启 Windows 11 DWM 原生圆角与阴影(`DWMWA_WINDOW_CORNER_PREFERENCE = 33`, `DWMWCP_ROUND = 2`)。
+/// 动态加载 `dwmapi.dll`,在 Win10 或精简系统上失败会静默退回 `SetWindowRgn`。
+unsafe fn try_enable_dwm_round(hwnd: HWND) -> bool {
+    type DwmSetWindowAttributeFn = unsafe extern "system" fn(HWND, u32, *const std::ffi::c_void, u32) -> windows::core::HRESULT;
+    let Ok(dll) = LoadLibraryW(w!("dwmapi.dll")) else { return false };
+    let Some(proc) = GetProcAddress(dll, windows::core::s!("DwmSetWindowAttribute")) else { return false };
+    let f: DwmSetWindowAttributeFn = std::mem::transmute(proc);
+    let pref: u32 = 2; // DWMWCP_ROUND
+    f(hwnd, 33, &pref as *const u32 as *const std::ffi::c_void, std::mem::size_of::<u32>() as u32).is_ok()
 }
 
 struct Metrics {
@@ -155,12 +200,6 @@ struct Metrics {
     small: HFONT,
     line_h: i32,
     pad: i32,
-}
-
-thread_local! {
-    /// 按 DPI 缓存字体。候选窗每次更新(每个键)都会走 apply/paint,而 CreateFontW/DeleteObject
-    /// 一次是几十到几百微秒——原来每次画都建两个字体,属于白花的钱。这个线程只服务一个窗口,缓存到线程里最简单。
-    static METRICS: std::cell::RefCell<Option<(u32, String, i32, Metrics)>> = const { std::cell::RefCell::new(None) };
 }
 
 unsafe fn make_metrics(hwnd: HWND, hdc: HDC, st: &CandStyle) -> Metrics {
@@ -184,7 +223,6 @@ unsafe fn make_metrics(hwnd: HWND, hdc: HDC, st: &CandStyle) -> Metrics {
             windows::core::PCWSTR(name.as_ptr()),
         )
     };
-    // 小字用于预编辑行:比正文小 4 像素,但不小于 10
     let font = mk(st.size.max(10));
     let small = mk((st.size - 4).max(10));
     let old = SelectObject(hdc, font.into());
@@ -194,7 +232,6 @@ unsafe fn make_metrics(hwnd: HWND, hdc: HDC, st: &CandStyle) -> Metrics {
     Metrics { font, small, line_h: tm.tmHeight + 6 * dpi / 96, pad: 8 * dpi / 96 }
 }
 
-/// 用当前 DPI 的缓存字体执行 `f`;DPI 变了(拖到另一块屏)才重建,旧字体释放。
 unsafe fn with_metrics<R>(hwnd: HWND, hdc: HDC, f: impl FnOnce(&Metrics) -> R) -> R {
     let dpi = GetDpiForWindow(hwnd).max(96);
     let st = style();
@@ -223,7 +260,17 @@ unsafe fn text_w(hdc: HDC, s: &str) -> i32 {
     sz.cx
 }
 
-unsafe fn lines_of(v: &View) -> Vec<String> {
+/// 翻页状态指示文本(放在预编辑行右侧)。纯函数。
+fn page_indicator(page: u32, last_page: bool) -> &'static str {
+    match (page > 0, !last_page) {
+        (true, true) => "▲ ▼",
+        (true, false) => "▲",
+        (false, true) => "▼",
+        (false, false) => "",
+    }
+}
+
+fn lines_of(v: &View) -> Vec<String> {
     v.ui
         .cands
         .iter()
@@ -240,6 +287,7 @@ unsafe fn lines_of(v: &View) -> Vec<String> {
 
 unsafe fn apply(hwnd: HWND) {
     let Some(v) = current_view() else {
+        HOVER_ROW.with(|h| h.set(None));
         let _ = ShowWindow(hwnd, SW_HIDE);
         return;
     };
@@ -249,7 +297,9 @@ unsafe fn apply(hwnd: HWND) {
         let lines = lines_of(&v);
         let mut width = lines.iter().map(|l| text_w(hdc, l)).max().unwrap_or(0);
         SelectObject(hdc, m.small.into());
-        width = width.max(text_w(hdc, &v.ui.preedit));
+        let pager = page_indicator(v.ui.page, v.ui.last_page);
+        let pre_w = text_w(hdc, &v.ui.preedit) + if pager.is_empty() { 0 } else { text_w(hdc, pager) + m.pad * 2 };
+        width = width.max(pre_w);
         SelectObject(hdc, old);
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
         let max_w = MAX_WIDTH * dpi / 96;
@@ -271,12 +321,18 @@ unsafe fn apply(hwnd: HWND) {
         x = (r.right - w).max(r.left);
     }
     let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    // 圆角:窗口区域裁成圆角矩形(系统负责释放这个 region)
-    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-    let rad = RADIUS * dpi / 96;
-    let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad);
-    if !rgn.is_invalid() {
-        let _ = SetWindowRgn(hwnd, Some(rgn), true);
+    // Win10 降级圆角:仅在未启用 DWM 原生圆角且窗口尺寸变化时才重建 HRGN
+    if !HAS_DWM_ROUND.load(Ordering::Relaxed) {
+        let prev = LAST_SIZE.with(|s| s.get());
+        if prev != (w, h) {
+            LAST_SIZE.with(|s| s.set((w, h)));
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let rad = RADIUS * dpi / 96;
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad);
+            if !rgn.is_invalid() {
+                let _ = SetWindowRgn(hwnd, Some(rgn), true);
+            }
+        }
     }
     let _ = InvalidateRect(Some(hwnd), None, true);
 }
@@ -286,6 +342,7 @@ unsafe fn paint(hwnd: HWND) {
     let hdc = BeginPaint(hwnd, &mut ps);
     if let Some(v) = current_view() {
         let c = colors(use_dark(style().theme));
+        let hover = HOVER_ROW.with(|h| h.get());
         with_metrics(hwnd, hdc, |m| {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
@@ -300,17 +357,25 @@ unsafe fn paint(hwnd: HWND) {
             let mut y = m.pad;
             let old = SelectObject(hdc, m.small.into());
             SetTextColor(hdc, COLORREF(c.preedit));
+            let pager = page_indicator(v.ui.page, v.ui.last_page);
+            let pager_w = if pager.is_empty() { 0 } else { text_w(hdc, pager) + m.pad };
             let mut pre = wide(&v.ui.preedit);
-            let mut r = RECT { left: m.pad, top: y, right: rc.right - m.pad, bottom: y + m.line_h };
+            let mut r = RECT { left: m.pad, top: y, right: (rc.right - m.pad - pager_w).max(m.pad), bottom: y + m.line_h };
             let _ = DrawTextW(hdc, &mut pre, &mut r, fmt);
+            if !pager.is_empty() {
+                let mut pg = wide(pager);
+                let mut pr = RECT { left: rc.right - m.pad - pager_w, top: y, right: rc.right - m.pad, bottom: y + m.line_h };
+                let _ = DrawTextW(hdc, &mut pg, &mut pr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+            }
             y += m.line_h;
             SelectObject(hdc, m.font.into());
             let lines = lines_of(&v);
             for (i, line) in lines.iter().enumerate() {
                 let hi = i as u32 == v.ui.highlighted;
-                if hi {
+                let hov = !hi && hover == Some(i);
+                if hi || hov {
                     let r = RECT { left: 3, top: y, right: rc.right - 3, bottom: y + m.line_h };
-                    let b = CreateSolidBrush(COLORREF(c.highlight));
+                    let b = CreateSolidBrush(COLORREF(if hi { c.highlight } else { c.hover }));
                     FillRect(hdc, &r, b);
                     let _ = DeleteObject(b.into());
                 }
@@ -321,7 +386,6 @@ unsafe fn paint(hwnd: HWND) {
                 y += m.line_h;
             }
             SelectObject(hdc, old);
-            // 点选换算用这份布局:它和刚才画出来的行位置完全一致
             *LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Layout { pad: m.pad, line_h: m.line_h, rows: v.ui.cands.len() });
         });
     }
@@ -345,13 +409,8 @@ fn digit_for(idx: usize) -> Option<u32> {
     (1..=9).contains(&n).then_some(n)
 }
 
-/// 合成一个数字键(1..=9)。为什么不直接上屏:候选窗在 server 进程里,
-/// 往应用里写文字只能由 tip 做;合成的数字键会走用户按键的同一条路(tip → server → 引擎选候选 → 上屏)。
-unsafe fn send_digit(n: u32) -> bool {
-    if !(1..=9).contains(&n) {
-        return false;
-    }
-    let vk = VIRTUAL_KEY(0x31 + (n - 1) as u16); // VK_1 = 0x31
+/// 合成单个虚拟键的按下+抬起。
+unsafe fn send_vk(vk: VIRTUAL_KEY) -> bool {
     let scan = MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16;
     let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -361,10 +420,34 @@ unsafe fn send_digit(n: u32) -> bool {
     SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32
 }
 
+/// 合成一个数字键(1..=9)。
+unsafe fn send_digit(n: u32) -> bool {
+    if !(1..=9).contains(&n) {
+        return false;
+    }
+    send_vk(VIRTUAL_KEY(0x31 + (n - 1) as u16))
+}
+
+/// 滚轮增量 → 翻页键(`-` 上一页 / `=` 下一页)。纯函数。
+fn wheel_page_vk(delta: i16) -> Option<VIRTUAL_KEY> {
+    if delta < 0 {
+        Some(VK_OEM_PLUS) // 向下滚 → 下一页(=)
+    } else if delta > 0 {
+        Some(VK_OEM_MINUS) // 向上滚 → 上一页(-)
+    } else {
+        None
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_APP_UPDATE => {
             apply(hwnd);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            refresh_system_dark();
+            let _ = InvalidateRect(Some(hwnd), None, true);
             LRESULT(0)
         }
         WM_PAINT => {
@@ -373,8 +456,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        // 点选:按行号换算成候选序号,再合成数字键。窗口不抢焦点(NOACTIVATE),应用还是前台,
-        // 所以这个键会送到应用里的 tip,和用户自己按数字是同一件事。
+        WM_MOUSEMOVE => {
+            if !TRACKING_LEAVE.with(|t| t.get()) {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    TRACKING_LEAVE.with(|t| t.set(true));
+                }
+            }
+            let y = ((lp.0 as i32) >> 16) as i16 as i32;
+            let layout = *LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+            let next = layout.and_then(|l| row_at(y, l));
+            let prev = HOVER_ROW.with(|h| h.replace(next));
+            if prev != next {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            TRACKING_LEAVE.with(|t| t.set(false));
+            if HOVER_ROW.with(|h| h.replace(None)).is_some() {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
+            if let Some(vk) = wheel_page_vk(delta) {
+                if !send_vk(vk) {
+                    crate::log::log("候选窗滚轮翻页:合成按键被系统拦下(提权应用?)");
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let y = ((lp.0 as i32) >> 16) as i16 as i32; // GET_Y_LPARAM
             let layout = *LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
@@ -400,6 +518,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 unsafe fn window_thread(handle: UiHandle) {
+    refresh_system_dark();
     *STATE.lock().unwrap() = Some(handle.state.clone());
     let inst = GetModuleHandleW(windows::core::PCWSTR::null()).unwrap_or_default();
     let cls = w!("TypeInputCandidateWindow");
@@ -407,6 +526,7 @@ unsafe fn window_thread(handle: UiHandle) {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(wndproc),
         hInstance: inst.into(),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         lpszClassName: cls,
         ..Default::default()
     });
@@ -414,8 +534,6 @@ unsafe fn window_thread(handle: UiHandle) {
     let hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         cls,
-        // 标题带上 server 的 pid:同一台机器上每个账户一个 server,窗口类名相同,
-        // 用 pid 才能区分(测试/排查时不至于找到别人的候选窗)。
         windows::core::PCWSTR(title.as_ptr()),
         WS_POPUP,
         0,
@@ -431,8 +549,16 @@ unsafe fn window_thread(handle: UiHandle) {
         crate::log::log("候选窗创建失败");
         return;
     };
+    if try_enable_dwm_round(hwnd) {
+        HAS_DWM_ROUND.store(true, Ordering::Relaxed);
+    }
     handle.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
-    crate::log::log(&format!("候选窗就绪 hwnd={:?} 标题=TypeInput {}", hwnd.0, std::process::id()));
+    crate::log::log(&format!(
+        "候选窗就绪 hwnd={:?} 标题=TypeInput {} dwm_round={}",
+        hwnd.0,
+        std::process::id(),
+        HAS_DWM_ROUND.load(Ordering::Relaxed)
+    ));
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
         let _ = TranslateMessage(&msg);
@@ -448,28 +574,23 @@ mod tests {
 
     #[test]
     fn click_maps_to_candidate_rows_only() {
-        // 顶部边距、预编辑行(第一行)→ 不是候选
         assert_eq!(row_at(0, L), None);
         assert_eq!(row_at(8, L), None);
         assert_eq!(row_at(37, L), None, "预编辑行的下半部分也不该被当成候选");
-        // 候选行:第 1 行 38..67,第 2 行 68..97,第 3 行 98..127
         assert_eq!(row_at(38, L), Some(0));
         assert_eq!(row_at(66, L), Some(0));
-        assert_eq!(row_at(67, L), Some(0), "67 还是第 1 行(行的下半部分是底部内边)");
+        assert_eq!(row_at(67, L), Some(0));
         assert_eq!(row_at(68, L), Some(1));
         assert_eq!(row_at(97, L), Some(1));
         assert_eq!(row_at(98, L), Some(2));
         assert_eq!(row_at(127, L), Some(2));
-        // 超出候选数(窗口底边距)不选
         assert_eq!(row_at(128, L), None);
         assert_eq!(row_at(200, L), None);
-        // 负数坐标(理论上不会出现)不 panic、不误选
         assert_eq!(row_at(-5, L), None);
     }
 
     #[test]
     fn only_first_nine_candidates_can_be_clicked() {
-        // 每页 6 个是常态,但配置可以更大;数字键只有 1..=9,超出范围的点选应当被忽略而不是选错
         let l = Layout { pad: 8, line_h: 30, rows: 12 };
         assert_eq!(row_at(38 + 30 * 8, l), Some(8), "第 9 个候选");
         assert_eq!(digit_for(0), Some(1));
@@ -483,8 +604,18 @@ mod tests {
         let dark = colors(true);
         assert_ne!(light.bg, dark.bg);
         assert_ne!(light.text, dark.text);
-        // 显式主题不看系统设置
         assert!(use_dark(CandTheme::Dark));
         assert!(!use_dark(CandTheme::Light));
+    }
+
+    #[test]
+    fn page_indicator_and_wheel_mapping() {
+        assert_eq!(page_indicator(0, true), "");
+        assert_eq!(page_indicator(0, false), "▼");
+        assert_eq!(page_indicator(1, false), "▲ ▼");
+        assert_eq!(page_indicator(2, true), "▲");
+        assert_eq!(wheel_page_vk(-120), Some(VK_OEM_PLUS));
+        assert_eq!(wheel_page_vk(120), Some(VK_OEM_MINUS));
+        assert_eq!(wheel_page_vk(0), None);
     }
 }

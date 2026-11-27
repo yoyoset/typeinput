@@ -13,7 +13,11 @@ use engine::config::{parse_kv, CandTheme, Config, PunctMode};
 use proto::{Request, Response};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, DeleteObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const ID_SCHEMA: usize = 101;
@@ -25,9 +29,21 @@ const ID_APPLY: usize = 106;
 const ID_SYNC: usize = 107;
 const ID_OPEN: usize = 108;
 const ID_STATUS: usize = 109;
+const ID_RANK: usize = 110;
+const ID_LOG: usize = 111;
+const ID_RESTART: usize = 112;
 
-const WIN_W: i32 = 520;
-const WIN_H: i32 = 470;
+const WIN_W_96: i32 = 540;
+const WIN_H_96: i32 = 520;
+
+const FONT_PRESETS: [&str; 6] = [
+    "Microsoft YaHei UI",
+    "Segoe UI",
+    "SimSun",
+    "SimHei",
+    "KaiTi",
+    "FangSong",
+];
 
 static SCHEMA_HWND: AtomicIsize = AtomicIsize::new(0);
 static PUNCT_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -35,6 +51,7 @@ static FONT_HWND: AtomicIsize = AtomicIsize::new(0);
 static SIZE_HWND: AtomicIsize = AtomicIsize::new(0);
 static THEME_HWND: AtomicIsize = AtomicIsize::new(0);
 static STATUS_HWND: AtomicIsize = AtomicIsize::new(0);
+static UI_FONT: AtomicIsize = AtomicIsize::new(0);
 static STATE: Mutex<Option<SettingsState>> = Mutex::new(None);
 
 #[derive(Clone)]
@@ -88,27 +105,38 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn scale(px: i32, dpi: i32) -> i32 {
+    (px * dpi + 48) / 96
+}
+
 #[allow(clippy::too_many_arguments)] // Win32 CreateWindowExW 本身就是一组窗口参数,抽象 struct 反而更绕。
-unsafe fn child(parent: HWND, class: PCWSTR, text: &str, style: WINDOW_STYLE, x: i32, y: i32, w: i32, h: i32, id: usize) -> HWND {
+unsafe fn child(parent: HWND, class: PCWSTR, text: &str, style: WINDOW_STYLE, x: i32, y: i32, w: i32, h: i32, id: usize, dpi: i32) -> HWND {
     let text = wide(text);
-    CreateWindowExW(
+    let ctrl = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         class,
         PCWSTR(text.as_ptr()),
         WS_CHILD | WS_VISIBLE | style,
-        x,
-        y,
-        w,
-        h,
+        scale(x, dpi),
+        scale(y, dpi),
+        scale(w, dpi),
+        scale(h, dpi),
         Some(parent),
         Some(HMENU(id as *mut _)),
         None,
         None,
     )
-    .unwrap_or_default()
+    .unwrap_or_default();
+    if !ctrl.is_invalid() {
+        let f = UI_FONT.load(Ordering::Relaxed);
+        if f != 0 {
+            SendMessageW(ctrl, WM_SETFONT, Some(WPARAM(f as usize)), Some(LPARAM(0)));
+        }
+    }
+    ctrl
 }
 
-unsafe fn combo(parent: HWND, id: usize, y: i32, choices: &[String], selected: &str) -> HWND {
+unsafe fn combo_list(parent: HWND, id: usize, y: i32, choices: &[String], selected_idx: usize, dpi: i32) -> HWND {
     let h = child(
         parent,
         w!("COMBOBOX"),
@@ -116,19 +144,41 @@ unsafe fn combo(parent: HWND, id: usize, y: i32, choices: &[String], selected: &
         WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
         190,
         y,
-        280,
-        180,
+        300,
+        220,
         id,
+        dpi,
     );
-    let mut selected_idx = 0usize;
-    for (i, item) in choices.iter().enumerate() {
+    for item in choices {
         let text = wide(item);
         SendMessageW(h, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(text.as_ptr() as isize)));
-        if item == selected {
-            selected_idx = i;
+    }
+    SendMessageW(h, CB_SETCURSEL, Some(WPARAM(selected_idx.min(choices.len().saturating_sub(1)))), Some(LPARAM(0)));
+    h
+}
+
+unsafe fn combo_editable(parent: HWND, id: usize, y: i32, presets: &[&str], current: &str, dpi: i32) -> HWND {
+    let h = child(
+        parent,
+        w!("COMBOBOX"),
+        "",
+        WINDOW_STYLE(CBS_DROPDOWN as u32) | WS_VSCROLL | WS_TABSTOP,
+        190,
+        y,
+        300,
+        220,
+        id,
+        dpi,
+    );
+    let mut seen = BTreeSet::new();
+    for item in std::iter::once(current).chain(presets.iter().copied()) {
+        if !item.is_empty() && seen.insert(item.to_string()) {
+            let text = wide(item);
+            SendMessageW(h, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(text.as_ptr() as isize)));
         }
     }
-    SendMessageW(h, CB_SETCURSEL, Some(WPARAM(selected_idx)), Some(LPARAM(0)));
+    let cur = wide(current);
+    let _ = SetWindowTextW(h, PCWSTR(cur.as_ptr()));
     h
 }
 
@@ -175,7 +225,8 @@ fn persist(path: &std::path::Path, updates: &BTreeMap<&str, String>) -> std::io:
     let mut seen = BTreeSet::new();
     let mut lines = Vec::new();
     for line in old.lines() {
-        if let Some((key, _)) = line.split_once('=') {
+        let clean = line.trim_start_matches('\u{feff}');
+        if let Some((key, _)) = clean.split_once('=') {
             let key = key.trim();
             if let Some(value) = updates.get(key) {
                 if seen.insert(key.to_string()) {
@@ -184,7 +235,7 @@ fn persist(path: &std::path::Path, updates: &BTreeMap<&str, String>) -> std::io:
                 continue;
             }
         }
-        lines.push(line.to_string());
+        lines.push(clean.to_string());
     }
     for (key, value) in updates {
         if !seen.contains(*key) {
@@ -273,50 +324,118 @@ unsafe fn open_config() {
     let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
 }
 
+unsafe fn open_rank_file() {
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(state) = state else { return };
+    let path = state.config.rank_path;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if !path.exists() {
+        let _ = std::fs::write(&path, "# TypeInput 候选习惯表(input\\ttext\\tscore\\tlast_ts\\tcount)\n");
+    }
+    let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
+    set_status("已用记事本打开习惯词表;手改后重启服务生效。");
+}
+
+unsafe fn open_log_dir() {
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(state) = state else { return };
+    let _ = std::fs::create_dir_all(&state.config.log_dir);
+    let _ = std::process::Command::new("explorer.exe").arg(&state.config.log_dir).spawn();
+}
+
+unsafe fn restart_server() {
+    // 仅结束当前用户的 typeinput-server.exe,下次打字或几百毫秒内 tip 会自动重新拉起
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let mut cmd = std::process::Command::new("taskkill.exe");
+    cmd.args(["/F", "/IM", "typeinput-server.exe"]);
+    if !user.is_empty() {
+        cmd.args(["/FI", &format!("USERNAME eq {user}")]);
+    }
+    match cmd.status() {
+        Ok(_) => set_status("已结束输入法服务;下次按键会自动拉起并加载最新配置。"),
+        Err(e) => set_status(&format!("重启服务失败: {e}")),
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let font = CreateFontW(
+                -scale(15, dpi),
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            UI_FONT.store(font.0 as isize, Ordering::Relaxed);
+
             let state = STATE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap();
             let labels = [
                 ("输入方案", 28),
-                ("标点策略", 82),
-                ("候选字体", 136),
-                ("候选字号 (10–40)", 190),
-                ("候选窗主题", 244),
+                ("标点策略", 78),
+                ("候选字体", 128),
+                ("候选字号 (10–40)", 178),
+                ("候选窗主题", 228),
             ];
             for (label, y) in labels {
-                child(hwnd, w!("STATIC"), label, WINDOW_STYLE(0), 28, y, 155, 24, 0);
+                child(hwnd, w!("STATIC"), label, WINDOW_STYLE(0), 28, y, 155, 24, 0, dpi);
             }
-            let sh = combo(hwnd, ID_SCHEMA, 24, &state.schemas, &state.config.schema);
+            let schema_idx = state.schemas.iter().position(|s| s == &state.config.schema).unwrap_or(0);
+            let sh = combo_list(hwnd, ID_SCHEMA, 24, &state.schemas, schema_idx, dpi);
             SCHEMA_HWND.store(sh.0 as isize, Ordering::SeqCst);
-            let puncts = ["auto", "ascii", "chinese"].map(str::to_string);
-            let punct_value = match state.config.punct {
-                PunctMode::Auto => "auto",
-                PunctMode::Ascii => "ascii",
-                PunctMode::Chinese => "chinese",
+
+            let puncts = [
+                "智能（中文标点，数字后半角）".to_string(),
+                "始终半角（代码/地址优先）".to_string(),
+                "始终中文（交由 Rime 方案）".to_string(),
+            ];
+            let punct_idx = match state.config.punct {
+                PunctMode::Auto => 0,
+                PunctMode::Ascii => 1,
+                PunctMode::Chinese => 2,
             };
-            let ph = combo(hwnd, ID_PUNCT, 78, &puncts, punct_value);
+            let ph = combo_list(hwnd, ID_PUNCT, 74, &puncts, punct_idx, dpi);
             PUNCT_HWND.store(ph.0 as isize, Ordering::SeqCst);
-            let edit_style = WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
-            let fh = child(hwnd, w!("EDIT"), &state.config.cand.font, edit_style, 190, 132, 280, 26, ID_FONT);
+
+            let fh = combo_editable(hwnd, ID_FONT, 124, &FONT_PRESETS, &state.config.cand.font, dpi);
             FONT_HWND.store(fh.0 as isize, Ordering::SeqCst);
-            let zh = child(hwnd, w!("EDIT"), &state.config.cand.size.to_string(), edit_style, 190, 186, 90, 26, ID_SIZE);
+
+            let edit_style = WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+            let zh = child(hwnd, w!("EDIT"), &state.config.cand.size.to_string(), edit_style, 190, 174, 90, 26, ID_SIZE, dpi);
             SIZE_HWND.store(zh.0 as isize, Ordering::SeqCst);
-            let themes = ["auto", "light", "dark"].map(str::to_string);
-            let theme_value = match state.config.cand.theme {
-                CandTheme::Auto => "auto",
-                CandTheme::Light => "light",
-                CandTheme::Dark => "dark",
+
+            let themes = ["跟随系统深浅色".to_string(), "浅色主题".to_string(), "深色主题".to_string()];
+            let theme_idx = match state.config.cand.theme {
+                CandTheme::Auto => 0,
+                CandTheme::Light => 1,
+                CandTheme::Dark => 2,
             };
-            let th = combo(hwnd, ID_THEME, 240, &themes, theme_value);
+            let th = combo_list(hwnd, ID_THEME, 224, &themes, theme_idx, dpi);
             THEME_HWND.store(th.0 as isize, Ordering::SeqCst);
 
-            child(hwnd, w!("BUTTON"), "保存并立即应用", WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 28, 300, 170, 34, ID_APPLY);
-            child(hwnd, w!("BUTTON"), "同步词库", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 212, 300, 112, 34, ID_SYNC);
-            child(hwnd, w!("BUTTON"), "打开配置目录", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 338, 300, 132, 34, ID_OPEN);
-            let help = "主题 auto 跟随 Windows;方案切换会应用到现有窗口。配置文件仍可手动编辑。";
-            child(hwnd, w!("STATIC"), help, WINDOW_STYLE(0), 28, 350, 450, 26, 0);
-            let status = child(hwnd, w!("STATIC"), "修改后点击“保存并立即应用”。", WINDOW_STYLE(0), 28, 378, 450, 26, ID_STATUS);
+            child(hwnd, w!("BUTTON"), "保存并立即应用", WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 28, 282, 165, 34, ID_APPLY, dpi);
+            child(hwnd, w!("BUTTON"), "同步词库", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 205, 282, 130, 34, ID_SYNC, dpi);
+            child(hwnd, w!("BUTTON"), "打开配置目录", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 347, 282, 143, 34, ID_OPEN, dpi);
+
+            child(hwnd, w!("BUTTON"), "编辑习惯词表", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 28, 328, 165, 32, ID_RANK, dpi);
+            child(hwnd, w!("BUTTON"), "打开日志目录", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 205, 328, 130, 32, ID_LOG, dpi);
+            child(hwnd, w!("BUTTON"), "重启输入法服务", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 347, 328, 143, 32, ID_RESTART, dpi);
+
+            let help = "习惯排序保存在 rank.tsv（选 1 次不动，多次自然靠前，30 天半衰期）。";
+            child(hwnd, w!("STATIC"), help, WINDOW_STYLE(0), 28, 378, 470, 24, 0, dpi);
+            let status = child(hwnd, w!("STATIC"), "修改后点击“保存并立即应用”。", WINDOW_STYLE(0), 28, 408, 470, 44, ID_STATUS, dpi);
             STATUS_HWND.store(status.0 as isize, Ordering::SeqCst);
             LRESULT(0)
         }
@@ -325,6 +444,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM)
                 ID_APPLY => save_settings(),
                 ID_SYNC => sync_dictionary(),
                 ID_OPEN => open_config(),
+                ID_RANK => open_rank_file(),
+                ID_LOG => open_log_dir(),
+                ID_RESTART => restart_server(),
                 _ => {}
             }
             LRESULT(0)
@@ -334,6 +456,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM)
             LRESULT(0)
         }
         WM_DESTROY => {
+            let f = UI_FONT.swap(0, Ordering::Relaxed);
+            if f != 0 {
+                let _ = DeleteObject(HFONT(f as *mut _).into());
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -343,6 +469,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM)
 
 fn main() {
     unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(load_state());
         let instance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
         let class = w!("TypeInputSettingsWindow");
@@ -358,6 +485,8 @@ fn main() {
             eprintln!("RegisterClassExW failed: {:?}", GetLastError());
             return;
         }
+        // 按主屏 DPI 计算初始窗口尺寸
+        let sys_dpi = windows::Win32::UI::HiDpi::GetDpiForSystem().max(96) as i32;
         let title = wide("TypeInput 设置");
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -366,8 +495,8 @@ fn main() {
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            WIN_W,
-            WIN_H,
+            scale(WIN_W_96, sys_dpi),
+            scale(WIN_H_96, sys_dpi),
             None,
             None,
             Some(instance.into()),
@@ -378,12 +507,13 @@ fn main() {
             return;
         };
         let _ = ShowWindow(hwnd, SW_SHOW);
-        // 从语言栏菜单启动时用户刚做了明确点击,尽力把新窗口带到前台。
         let _ = SetForegroundWindow(hwnd);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if !IsDialogMessageW(hwnd, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 }
@@ -409,6 +539,18 @@ mod tests {
         assert!(text.contains("cand_size = 22"));
         assert!(text.contains("punct = ascii"));
         assert_eq!(text.matches("schema =").count(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn persist_strips_bom_on_first_line_without_duplicating_key() {
+        let path = std::env::temp_dir().join(format!("typeinput-settings-bom-{}.txt", std::process::id()));
+        std::fs::write(&path, "\u{feff}schema = old\ncand_size = 18\n").unwrap();
+        let updates = BTreeMap::from([("schema", "wanxiang".to_string())]);
+        persist(&path, &updates).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("schema =").count(), 1);
+        assert!(text.starts_with("schema = wanxiang\n"));
         let _ = std::fs::remove_file(path);
     }
 }

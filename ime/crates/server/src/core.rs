@@ -48,6 +48,10 @@ struct Sess {
     /// 上屏的文字、原样交给应用的按键都记进来;退格退掉一个;方向键/失焦等会把它清空(不知道了)。
     /// 长度封顶,只用来回答"紧挨着光标的那个字是什么"。
     app_chars: Vec<char>,
+    /// 第 0 页启用了习惯重排时的"展示序号 → 引擎全局序号"映射。
+    rerank_map: Option<Vec<usize>>,
+    /// 上一次组词时的原始按键串,用于完整上屏时记录习惯排序。
+    last_raw: String,
 }
 
 /// `app_chars` 最多记这么多(只需要最后几个,封顶避免无界增长)。
@@ -83,6 +87,10 @@ pub struct Core<E: Engine> {
     status: Status,
     /// 状态持久化文件(None = 测试里不落盘)。
     state_path: Option<std::path::PathBuf>,
+    /// 渐进式候选习惯重排器(不写进 Lua,在服务端按有效衰减频次与门槛重排第 0 页)。
+    ranker: crate::ranker::Ranker,
+    /// 习惯表持久化文件(None = 测试里不落盘)。
+    rank_path: Option<std::path::PathBuf>,
 }
 
 /// 一次纠错计算任务:在 `gen` 这个时刻,会话的输入是 `input`,引擎首选是 `top0`。
@@ -156,7 +164,22 @@ impl<E: Engine> Core<E> {
             punct: PunctMode::Auto,
             status: Status::default(),
             state_path: None,
+            ranker: crate::ranker::Ranker::new(),
+            rank_path: None,
         }
+    }
+
+    /// 注入习惯重排器与持久化路径(None = 不落盘)。
+    pub fn set_ranker(&mut self, ranker: crate::ranker::Ranker, path: Option<std::path::PathBuf>) {
+        self.ranker = ranker;
+        self.rank_path = path;
+    }
+
+    /// 取出待落盘的习惯表快照(由后台防抖线程或优雅退出路径在锁外原子写盘)。
+    pub fn take_ranker_flush(&mut self) -> Option<(std::path::PathBuf, String)> {
+        let path = self.rank_path.clone()?;
+        let content = self.ranker.take_dirty_snapshot()?;
+        Some((path, content))
     }
 
     /// 标点策略(见 [`PunctMode`])。配置项 `punct`。
@@ -192,6 +215,8 @@ impl<E: Engine> Core<E> {
                 sess.last_ui = None;
                 sess.pos = None;
                 sess.corr.clear();
+                sess.rerank_map = None;
+                sess.last_raw.clear();
                 sess.gen += 1;
             }
             let session_sids: Vec<usize> = self.sessions.values().filter_map(|s| s.engine_sid).collect();
@@ -258,6 +283,8 @@ impl<E: Engine> Core<E> {
             s.last_ui = None;
             s.pos = None;
             s.corr.clear();
+            s.rerank_map = None;
+            s.last_raw.clear();
             s.gen += 1;
         }
         // 重建:新会话创建时会应用当前全局状态(见 engine_sid)
@@ -423,14 +450,46 @@ impl<E: Engine> Core<E> {
     /// 键处理后统一生成应答:取 commit 和当前显示状态,并决定候选窗动作。
     fn after_key(&mut self, session: u32, eat: bool) -> (Response, Option<UiCmd>) {
         let sid = self.engine_sid(session).expect("调用前已确认引擎和会话存在");
-        let eng = self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)");
-        let commit = eng.take_commit(sid);
-        let snap = eng.snapshot(sid);
+        let (commit, mut snap, raw) = {
+            let eng = self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)");
+            let commit = eng.take_commit(sid);
+            let snap = eng.snapshot(sid);
+            let raw = eng.raw_input(sid);
+            (commit, snap, raw)
+        };
+        let now = crate::ranker::now_secs();
+        // 完整上屏(组词结束)时记录习惯:纯内存更新,由后台防抖线程异步落盘,绝不在按键路径碰磁盘。
+        if let (Some(text), None) = (commit.as_deref(), &snap) {
+            let prev_raw = self.sessions.get(&session).map(|s| s.last_raw.clone()).unwrap_or_default();
+            if !prev_raw.is_empty() {
+                self.ranker.record(&prev_raw, text, now);
+            }
+        }
+        // 第 0 页且该输入串存在达标习惯时才跨页拉取并重排;冷路径零额外开销。
+        let mut rerank_map = None;
+        if let Some(s) = snap.as_mut() {
+            if s.page == 0 && !raw.is_empty() && self.ranker.has_active_habit(&raw, now) {
+                let page_size = s.cands.len().max(1);
+                let pool = self
+                    .engine
+                    .as_mut()
+                    .expect("引擎已就绪(会话建立后才有引擎调用)")
+                    .candidates(sid, crate::ranker::RERANK_POOL);
+                if !pool.is_empty() {
+                    let (new_cands, map) = self.ranker.rerank(&raw, &pool, page_size, now);
+                    s.cands = new_cands;
+                    s.highlighted = s.highlighted.min(s.cands.len().saturating_sub(1));
+                    rerank_map = Some(map);
+                }
+            }
+        }
         let covered = snap.as_ref().map(|x| x.covered).unwrap_or(false);
         let ui = snap.map(to_ui);
         let s = self.sessions.get_mut(&session).expect("after_key 调用前已确认会话存在");
         s.last_ui = ui.clone();
         s.last_covered = covered;
+        s.rerank_map = rerank_map;
+        s.last_raw = if ui.is_some() { raw } else { String::new() };
         s.gen += 1;
         s.corr.clear(); // 输入变了,旧的纠错作废
         if let Some(t) = commit.as_deref() {
@@ -448,6 +507,21 @@ impl<E: Engine> Core<E> {
             }
         };
         (Response::Key { eat, commit, ui }, cmd)
+    }
+
+    /// 第 0 页启用了习惯重排时,把空格或数字键 1..=page_len 换算成引擎全局序号。
+    fn reranked_engine_index(&self, session: u32, keysym: i32, ch: u32, mods: u8) -> Option<usize> {
+        if mods & (proto::MOD_CTRL | proto::MOD_ALT | proto::MOD_SHIFT) != 0 {
+            return None;
+        }
+        let s = self.sessions.get(&session)?;
+        let map = s.rerank_map.as_ref()?;
+        if keysym == 0x20 {
+            let hi = s.last_ui.as_ref().map(|u| u.highlighted as usize).unwrap_or(0);
+            return map.get(hi).copied();
+        }
+        let d = char::from_u32(ch)?.to_digit(10).filter(|d| (1..=9).contains(d))? as usize;
+        map.get(d - 1).copied()
     }
 
     /// 是不是在选纠错候选:有纠错、按的是无修饰的数字键、且数字落在纠错候选的标号范围内。
@@ -474,6 +548,8 @@ impl<E: Engine> Core<E> {
             s.pos = None;
             s.gen += 1;
             s.corr.clear();
+            s.rerank_map = None;
+            s.last_raw.clear();
             note_chars(s, &text);
         }
         (Response::Key { eat: true, commit: Some(text), ui: None }, self.hide(session))
@@ -483,7 +559,11 @@ impl<E: Engine> Core<E> {
     /// 这样不会在引擎里留下一个"只有标点"的组词段,也就不需要退格去删它。
     fn commit_with_punct(&mut self, session: u32, c: char) -> (Response, Option<UiCmd>) {
         let sid = self.sessions[&session].engine_sid.expect("会话建立时已创建引擎会话");
-        self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").process_key(sid, 0x20, 0); // 空格就是"上屏"键,和用户自己按空格走同一条路
+        if let Some(eng_idx) = self.reranked_engine_index(session, 0x20, 0, 0) {
+            self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").select_candidate(sid, eng_idx);
+        } else {
+            self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").process_key(sid, 0x20, 0); // 空格就是"上屏"键,和用户自己按空格走同一条路
+        }
         let (resp, cmd) = self.after_key(session, true);
         match resp {
             Response::Key { eat, commit, ui } => {
@@ -503,7 +583,21 @@ impl<E: Engine> Core<E> {
                 // 将来要支持双版本时在这里比较,并按较小的版本说话。
                 let id = self.next_id;
                 self.next_id += 1;
-                self.sessions.insert(id, Sess { engine_sid: None, exe, last_ui: None, last_covered: false, pos: None, gen: 0, corr: Vec::new(), app_chars: Vec::new() });
+                self.sessions.insert(
+                    id,
+                    Sess {
+                        engine_sid: None,
+                        exe,
+                        last_ui: None,
+                        last_covered: false,
+                        pos: None,
+                        gen: 0,
+                        corr: Vec::new(),
+                        app_chars: Vec::new(),
+                        rerank_map: None,
+                        last_raw: String::new(),
+                    },
+                );
                 crate::log::log(&format!("会话 {id} ← {}", self.sessions[&id].exe));
                 // 在 Hello 里就建好引擎会话:接万象后新建会话要 ~550ms,不能留到第一个键的路径上。
                 // tip 在后台线程里等 Hello 应答,这点耗时用户感觉不到。引擎没就绪时留到第一个键(此时键本来就放行)。
@@ -550,6 +644,15 @@ impl<E: Engine> Core<E> {
                     return (Response::Key { eat, commit, ui }, None);
                 }
                 let composing = !self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").raw_input(sid).is_empty();
+                // 第 0 页启用了习惯重排时,空格和数字键 1..=page_len 按映射选引擎全局候选
+                if composing {
+                    if let Some(eng_idx) = self.reranked_engine_index(session, keysym, ch, mods) {
+                        let ok = self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").select_candidate(sid, eng_idx);
+                        let (resp, cmd) = self.after_key(session, ok);
+                        self.refresh_status_from(sid);
+                        return (resp, cmd);
+                    }
+                }
                 // 标点策略见 `policy::punct_action`(纯函数,单测覆盖各分支)
                 let mut engine_punct = false;
                 if let Some(c) = punct_char(ch, mods) {
@@ -623,7 +726,11 @@ impl<E: Engine> Core<E> {
                     return (Response::Err("引擎未就绪".into()), None);
                 }
                 let sid = self.sessions[&session].engine_sid.expect("会话建立时已创建引擎会话");
-                let ok = self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").select_on_page(sid, index as usize);
+                let mapped = self.sessions.get(&session).and_then(|s| s.rerank_map.as_ref()).and_then(|m| m.get(index as usize).copied());
+                let ok = match mapped {
+                    Some(eng_idx) => self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").select_candidate(sid, eng_idx),
+                    None => self.engine.as_mut().expect("引擎已就绪(会话建立后才有引擎调用)").select_on_page(sid, index as usize),
+                };
                 self.after_key(session, ok)
             }
             Request::Pos { session, visible, x, y, h } => {
@@ -654,6 +761,8 @@ impl<E: Engine> Core<E> {
                         s.pos = None;
                         s.gen += 1;
                         s.corr.clear();
+                        s.rerank_map = None;
+                        s.last_raw.clear();
                         s.app_chars.clear(); // 失焦后不知道应用里光标前是什么
                     }
                     return (Response::Ok, self.hide(session));
@@ -671,6 +780,8 @@ impl<E: Engine> Core<E> {
                     s.pos = None;
                     s.gen += 1;
                     s.corr.clear();
+                    s.rerank_map = None;
+                    s.last_raw.clear();
                     s.app_chars.clear();
                 }
                 (Response::Ok, self.hide(session))
@@ -710,6 +821,8 @@ impl<E: Engine> Core<E> {
                     s.pos = None;
                     s.gen += 1;
                     s.corr.clear();
+                    s.rerank_map = None;
+                    s.last_raw.clear();
                 }
                 if let Some(p) = self.state_path.clone() {
                     if let Err(e) = crate::state::save(&p, next) {
@@ -1417,5 +1530,140 @@ mod tests {
         // 引擎里不留"只有标点"的组词段,所以不存在需要退格去删的隐形预编辑
         let (r, _) = c.handle(Request::Poll { session: s });
         assert!(matches!(r, Response::Key { ui: None, .. }), "{r:?}");
+    }
+
+    /// 模拟多候选词典引擎(如 sm -> 审美/说明/什么),用于验证渐进习惯重排与选词映射。
+    struct DictMock {
+        buf: HashMap<usize, String>,
+        commit: HashMap<usize, String>,
+        next: usize,
+        words: Vec<&'static str>,
+    }
+    impl DictMock {
+        fn new(words: Vec<&'static str>) -> Self {
+            Self { buf: HashMap::new(), commit: HashMap::new(), next: 0, words }
+        }
+    }
+    impl Engine for DictMock {
+        fn create_session(&mut self) -> Option<usize> {
+            self.next += 1;
+            Some(self.next)
+        }
+        fn destroy_session(&mut self, _: usize) {}
+        fn process_key(&mut self, sid: usize, keysym: i32, _: i32) -> bool {
+            let b = self.buf.entry(sid).or_default();
+            match keysym {
+                0x61..=0x7a => {
+                    b.push(keysym as u8 as char);
+                    true
+                }
+                0x20 if !b.is_empty() => {
+                    self.commit.insert(sid, self.words[0].into());
+                    b.clear();
+                    true
+                }
+                0x31..=0x39 if !b.is_empty() => {
+                    let idx = (keysym - 0x31) as usize;
+                    if let Some(w) = self.words.get(idx) {
+                        self.commit.insert(sid, (*w).into());
+                        b.clear();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+        fn take_commit(&mut self, sid: usize) -> Option<String> {
+            self.commit.remove(&sid)
+        }
+        fn snapshot(&mut self, sid: usize) -> Option<Snapshot> {
+            let b = self.buf.get(&sid)?;
+            if b.is_empty() {
+                return None;
+            }
+            let cands = self.words.iter().take(3).map(|w| Cand { text: (*w).into(), comment: String::new() }).collect();
+            Some(Snapshot { preedit: b.clone(), caret: b.len(), cands, highlighted: 0, page: 0, last_page: false, covered: true })
+        }
+        fn candidates(&mut self, sid: usize, limit: usize) -> Vec<Cand> {
+            if self.buf.get(&sid).map(|s| s.is_empty()).unwrap_or(true) {
+                return Vec::new();
+            }
+            self.words.iter().take(limit).map(|w| Cand { text: (*w).into(), comment: String::new() }).collect()
+        }
+        fn clear(&mut self, sid: usize) {
+            self.buf.remove(&sid);
+        }
+        fn select_on_page(&mut self, sid: usize, index: usize) -> bool {
+            self.select_candidate(sid, index)
+        }
+        fn select_candidate(&mut self, sid: usize, index: usize) -> bool {
+            if let Some(w) = self.words.get(index) {
+                self.commit.insert(sid, (*w).into());
+                self.buf.remove(&sid);
+                true
+            } else {
+                false
+            }
+        }
+        fn select_schema(&mut self, _: usize, _: &str) -> bool {
+            true
+        }
+        fn raw_input(&mut self, sid: usize) -> String {
+            self.buf.get(&sid).cloned().unwrap_or_default()
+        }
+        fn get_option(&mut self, _: usize, _: &str) -> bool {
+            false
+        }
+        fn set_option(&mut self, _: usize, _: &str, _: bool) {}
+        fn sync_user_data(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn gradual_rerank_does_not_promote_on_first_pick_and_maps_space_and_digits() {
+        let mut c = Core::new("wanxiang");
+        c.set_engine(DictMock::new(vec!["审美", "说明", "什么", "司马"]));
+        let (Response::HelloAck { session: s, .. }, _) = c.handle(Request::Hello { version: 1, pid: 1, exe: "t.exe".into() }) else {
+            panic!("hello");
+        };
+        let type_sm = |c: &mut Core<DictMock>| {
+            c.handle(Request::Key { session: s, vk: 0x53, ch: 's' as u32, mods: 0 });
+            let (Response::Key { ui: Some(u), .. }, _) = c.handle(Request::Key { session: s, vk: 0x4D, ch: 'm' as u32, mods: 0 }) else {
+                panic!("sm ui");
+            };
+            u
+        };
+
+        // 第 1 次选第 3 个"什么"
+        let u = type_sm(&mut c);
+        assert_eq!(u.cands[0].text, "审美");
+        let (r, _) = c.handle(Request::Key { session: s, vk: 0x33, ch: '3' as u32, mods: 0 });
+        assert_eq!(r, Response::Key { eat: true, commit: Some("什么".into()), ui: None });
+
+        // 选 1 次后:排名不动("审美"仍第 1)
+        let u = type_sm(&mut c);
+        assert_eq!(u.cands[0].text, "审美");
+        assert_eq!(u.cands[2].text, "什么");
+
+        // 第 2 次选"什么":升到第 2(不直接跳顶)
+        let (r, _) = c.handle(Request::Key { session: s, vk: 0x33, ch: '3' as u32, mods: 0 });
+        assert_eq!(r, Response::Key { eat: true, commit: Some("什么".into()), ui: None });
+        let u = type_sm(&mut c);
+        assert_eq!(u.cands[0].text, "审美");
+        assert_eq!(u.cands[1].text, "什么");
+
+        // 第 3 次按数字 2 选"什么":映射回引擎索引 2 上屏"什么",下一次升至第 1
+        let (r, _) = c.handle(Request::Key { session: s, vk: 0x32, ch: '2' as u32, mods: 0 });
+        assert_eq!(r, Response::Key { eat: true, commit: Some("什么".into()), ui: None });
+        let u = type_sm(&mut c);
+        assert_eq!(u.cands[0].text, "什么");
+        assert_eq!(u.cands[1].text, "审美");
+
+        // 此时按空格应直接上屏重排后的第 1 项"什么",而不是引擎原第 1 项"审美"
+        let (r, _) = c.handle(Request::Key { session: s, vk: 0x20, ch: ' ' as u32, mods: 0 });
+        assert_eq!(r, Response::Key { eat: true, commit: Some("什么".into()), ui: None });
     }
 }

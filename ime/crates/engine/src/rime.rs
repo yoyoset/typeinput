@@ -91,6 +91,13 @@ struct RimeCommit {
     text: *const c_char,
 }
 
+#[repr(C)]
+struct RimeCandidateListIterator {
+    ptr: *mut c_void,
+    index: c_int,
+    candidate: RimeCandidate,
+}
+
 type FnTraits = unsafe extern "C" fn(*mut RimeTraits);
 type FnVoid = unsafe extern "C" fn();
 type FnBool1 = unsafe extern "C" fn(c_int) -> c_int;
@@ -104,6 +111,9 @@ type FnCtx = unsafe extern "C" fn(usize, *mut RimeContext) -> c_int;
 type FnFreeCtx = unsafe extern "C" fn(*mut RimeContext) -> c_int;
 type FnSelSchema = unsafe extern "C" fn(usize, *const c_char) -> c_int;
 type FnSelCand = unsafe extern "C" fn(usize, usize) -> c_int;
+type FnCandFromIndex = unsafe extern "C" fn(usize, *mut RimeCandidateListIterator, c_int) -> c_int;
+type FnCandNext = unsafe extern "C" fn(*mut RimeCandidateListIterator) -> c_int;
+type FnCandEnd = unsafe extern "C" fn(*mut RimeCandidateListIterator);
 type FnVersion = unsafe extern "C" fn() -> *const c_char;
 type FnGetInput = unsafe extern "C" fn(usize) -> *const c_char;
 type FnGetOption = unsafe extern "C" fn(usize, *const c_char) -> c_int;
@@ -125,6 +135,10 @@ pub struct RimeEngine {
     f_get_ctx: FnCtx,
     f_free_ctx: FnFreeCtx,
     f_sel_cand_page: FnSelCand,
+    f_sel_cand: FnSelCand,
+    f_cand_from_index: FnCandFromIndex,
+    f_cand_next: FnCandNext,
+    f_cand_end: FnCandEnd,
     f_sel_schema: FnSelSchema,
     f_get_input: FnGetInput,
     f_get_option: FnGetOption,
@@ -253,6 +267,10 @@ impl RimeEngine {
                 f_get_ctx: f!("get_context", FnCtx),
                 f_free_ctx: f!("free_context", FnFreeCtx),
                 f_sel_cand_page: f!("select_candidate_on_current_page", FnSelCand),
+                f_sel_cand: f!("select_candidate", FnSelCand),
+                f_cand_from_index: f!("candidate_list_from_index", FnCandFromIndex),
+                f_cand_next: f!("candidate_list_next", FnCandNext),
+                f_cand_end: f!("candidate_list_end", FnCandEnd),
                 f_sel_schema: f!("select_schema", FnSelSchema),
                 f_get_input: f!("get_input", FnGetInput),
                 f_get_option: f!("get_option", FnGetOption),
@@ -338,6 +356,27 @@ impl Engine for RimeEngine {
 
     fn select_on_page(&mut self, sid: SessionId, index: usize) -> bool {
         unsafe { (self.f_sel_cand_page)(sid, index) != 0 }
+    }
+
+    fn select_candidate(&mut self, sid: SessionId, index: usize) -> bool {
+        unsafe { (self.f_sel_cand)(sid, index) != 0 }
+    }
+
+    fn candidates(&mut self, sid: SessionId, limit: usize) -> Vec<Cand> {
+        unsafe {
+            let mut it: RimeCandidateListIterator = std::mem::zeroed();
+            let mut out = Vec::with_capacity(limit.min(32));
+            if (self.f_cand_from_index)(sid, &mut it, 0) != 0 {
+                while out.len() < limit && (self.f_cand_next)(&mut it) != 0 {
+                    out.push(Cand {
+                        text: to_string(it.candidate.text),
+                        comment: to_string(it.candidate.comment),
+                    });
+                }
+                (self.f_cand_end)(&mut it);
+            }
+            out
+        }
     }
 
     fn get_option(&mut self, sid: SessionId, name: &str) -> bool {

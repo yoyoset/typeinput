@@ -63,6 +63,8 @@ pub struct Config {
     pub punct: PunctMode,
     /// 输入状态(中/英、简/繁)的持久化文件。
     pub state_path: PathBuf,
+    /// 候选习惯排序的持久化文件(`rank.tsv`)。
+    pub rank_path: PathBuf,
     /// 候选窗外观。
     pub cand: CandStyle,
     /// 日志目录。
@@ -148,6 +150,7 @@ impl Config {
             schema: "luna_pinyin_simp".into(),
             punct: PunctMode::Auto,
             state_path: e(r"%APPDATA%\TypeInput\state.txt"),
+            rank_path: e(r"%APPDATA%\TypeInput\rank.tsv"),
             cand: CandStyle::default(),
             log_dir: e(r"%LOCALAPPDATA%\TypeInput\log"),
         }
@@ -166,6 +169,7 @@ impl Config {
                 "literal_punct" => self.punct = if is_truthy(v) { PunctMode::Ascii } else { PunctMode::Chinese },
                 "log_dir" => self.log_dir = p(),
                 "state_file" => self.state_path = p(),
+                "rank_file" => self.rank_path = p(),
                 "cand_font" => {
                     // 空值忽略,别把字体名清空(那会让 GDI 落到很丑的系统字体)
                     if !v.trim().is_empty() {

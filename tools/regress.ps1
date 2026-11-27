@@ -21,12 +21,12 @@ $failed = 0
 if (-not $env:TYPEINPUT_E2E_WANXIANG_DIR) {
     $wx = Join-Path $env:APPDATA "TypeInput\rime_wanxiang"
     if (-not (Test-Path $wx)) {
-        Write-Host "缺少万象用户目录: $wx（先按 README 复制并叠层）" -ForegroundColor Red
+        Write-Host "Missing wanxiang user dir: $wx (follow README to copy and apply rime_layer.py first)" -ForegroundColor Red
         exit 2
     }
     $env:TYPEINPUT_E2E_WANXIANG_DIR = $wx
 }
-# 缺环境时让 e2e 失败而不是静默跳过(审查查出来的"假绿")
+# Fail e2e instead of silently skipping when prerequisites are missing.
 $env:TYPEINPUT_REQUIRE_E2E = "1"
 
 if (-not $SkipUnit) {

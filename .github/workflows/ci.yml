@@ -33,3 +33,7 @@ jobs:
 
       - name: release build
         run: cargo build --release
+
+      - name: python tool tests
+        working-directory: .
+        run: python -m unittest discover -s tools -p "test_*.py" -v

@@ -43,11 +43,22 @@ pub fn request(reason: &str) {
         loop {
             match core.try_lock() {
                 Ok(mut g) => {
+                    let pending = g.take_ranker_flush();
                     drop(g.take_engine()); // RimeEngine 的 Drop 里 RimeFinalize
+                    drop(g);
+                    if let Some((path, content)) = pending {
+                        let _ = crate::ranker::Ranker::write_atomic(&path, &content);
+                    }
                     break;
                 }
                 Err(TryLockError::Poisoned(p)) => {
-                    drop(p.into_inner().take_engine());
+                    let mut g = p.into_inner();
+                    let pending = g.take_ranker_flush();
+                    drop(g.take_engine());
+                    drop(g);
+                    if let Some((path, content)) = pending {
+                        let _ = crate::ranker::Ranker::write_atomic(&path, &content);
+                    }
                     break;
                 }
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),

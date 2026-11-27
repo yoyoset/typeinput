@@ -15,6 +15,7 @@ mod core;
 mod corrector;
 mod log;
 mod policy;
+mod ranker;
 mod shutdown;
 mod state;
 mod ui;
@@ -53,7 +54,13 @@ fn load_config() -> Config {
     }
     // 环境变量覆盖(测试/排查用)
     let mut kv = std::collections::BTreeMap::new();
-    for (env, key) in [("TYPEINPUT_SCHEMA", "schema"), ("TYPEINPUT_USER_DIR", "rime_user_dir"), ("TYPEINPUT_SHARED_DIR", "rime_shared_dir")] {
+    for (env, key) in [
+        ("TYPEINPUT_SCHEMA", "schema"),
+        ("TYPEINPUT_USER_DIR", "rime_user_dir"),
+        ("TYPEINPUT_SHARED_DIR", "rime_shared_dir"),
+        ("TYPEINPUT_RANK_FILE", "rank_file"),
+        ("TYPEINPUT_STATE_FILE", "state_file"),
+    ] {
         if let Some(v) = env_lookup(env) {
             kv.insert(key.to_string(), v);
         }
@@ -250,11 +257,27 @@ fn main() {
             c.set_status(st);
         }
         c.set_state_path(cfg.state_path.clone());
+        let ranker = ranker::Ranker::load(&cfg.rank_path);
+        log::log(&format!("习惯排序已加载 {} 条 ({})", ranker.len(), cfg.rank_path.display()));
+        c.set_ranker(ranker, Some(cfg.rank_path.clone()));
         Arc::new(Mutex::new(c))
     };
     let ui = ui::spawn(cfg.cand.clone());
     let trig = Arc::new(corrector::Trigger::new());
     shutdown::install(core.clone());
+    // 习惯排序后台防抖落盘:每 3 秒检查一次,仅在 dirty 时在锁外原子写盘,不阻塞上屏
+    {
+        let c = core.clone();
+        let _ = std::thread::Builder::new().name("ranker-flush".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let pending = c.lock().unwrap_or_else(|p| p.into_inner()).take_ranker_flush();
+            if let Some((path, content)) = pending {
+                if let Err(e) = ranker::Ranker::write_atomic(&path, &content) {
+                    log::log(&format!("保存习惯排序失败: {e}"));
+                }
+            }
+        });
+    }
     {
         let (c, u, t) = (core.clone(), ui.clone(), trig.clone());
         corrector::spawn(c, u, t);

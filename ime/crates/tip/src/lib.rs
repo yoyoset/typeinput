@@ -293,6 +293,8 @@ struct State {
     cand: Option<ITfCandidateListUIElement>,
     cand_data: Arc<Mutex<CandData>>,
     pb_show: bool,
+    /// 上一次向 server 上报的光标矩形与可见状态(同一轮组词坐标不变时不重复发 Pos IPC)。
+    last_pos: Option<(bool, i32, i32, i32)>,
     /// OnTestKeyDown 里已经向 server 问过的结果,OnKeyDown 复用(librime 没有 dry-run)。
     cache: Option<(u32, u32, Response)>,
     /// OnTestKeyUp 里已经问过 server 的结果(同 `cache`,但是抬起事件)。
@@ -327,6 +329,7 @@ impl Tip {
                 cand: None,
                 cand_data: Arc::new(Mutex::new(CandData::default())),
                 pb_show: true,
+                last_pos: None,
                 cache: None,
                 up_cache: None,
                 link: Link::new(),
@@ -503,6 +506,7 @@ impl ITfTextInputProcessor_Impl for Tip_Impl {
             }
             st.comp = None;
             st.last_ui = None;
+            st.last_pos = None;
             st.cache = None;
             Ok(())
         })
@@ -531,6 +535,7 @@ impl ITfThreadMgrEventSink_Impl for Tip_Impl {
             }
             if !gained {
                 st.cache = None;
+                st.last_pos = None;
             }
             drop(st);
             if gained {
@@ -555,6 +560,7 @@ impl ITfCompositionSink_Impl for Tip_Impl {
                 let mut st = lock(&self.st.0);
                 st.comp = None;
                 st.last_ui = None;
+                st.last_pos = None;
                 st.cache = None;
                 st.link.call(|s| Request::Clear { session: s }, KEY_TIMEOUT);
             }
@@ -756,7 +762,11 @@ impl Tip_Impl {
                 let mut st = lock(&self.st.0);
                 st.last_ui = Some(u);
                 if let Request::Pos { visible, x, y, h, .. } = msg {
-                    st.link.call(|s| Request::Pos { session: s, visible, x, y, h }, KEY_TIMEOUT);
+                    let pos_key = (visible, x, y, h);
+                    if st.last_pos != Some(pos_key) {
+                        st.last_pos = Some(pos_key);
+                        st.link.call(|s| Request::Pos { session: s, visible, x, y, h }, KEY_TIMEOUT);
+                    }
                 }
             }
             None => {
@@ -764,7 +774,10 @@ impl Tip_Impl {
                 if had {
                     self.cancel_composition(pic);
                 }
-                lock(&self.st.0).last_ui = None;
+                let mut st = lock(&self.st.0);
+                st.last_ui = None;
+                st.last_pos = None;
+                drop(st);
                 self.end_ui_element();
             }
         }
