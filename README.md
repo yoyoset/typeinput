@@ -1,147 +1,196 @@
-# TypeInput(工作名)
+# TypeInput
 
-**AI 时代的本地中文输入法:自有 Rust 前端 + 可替换的 Rime 引擎 + 旁路的本地 AI 服务。**
+[![CI](https://github.com/yoyoset/typeinput/actions/workflows/ci.yml/badge.svg)](https://github.com/yoyoset/typeinput/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)](#快速开始)
+[![Rust](https://img.shields.io/badge/rust-2021-orange)](#开发与测试)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-*English summary: a Windows Chinese IME built as a thin Rust TSF text service (`tip.dll`) plus a per-user
-server that drives librime over a named pipe. The data format stays Rime-compatible, the engine sits behind
-a trait, and a local AI service is planned as a side channel that never sits in the key path. Early stage:
-typing works in Notepad and in a game (Diablo II: Resurrected) that other open-source IMEs struggle with;
-docs are in Chinese.*
+**面向 AI 时代的本地 Windows 中文输入法：自有 Rust TSF 前端 + 可替换的 Rime 引擎 + 旁路本地 AI 架构。**
 
-## 为什么做
+> *English summary: **TypeInput** is a local-only Windows 10/11 (x64) Chinese IME built as a thin Rust TSF text service (`tip.dll`) talking over per-user named pipes to a resident Rust server (`typeinput-server.exe`) driving `librime` behind a clean `Engine` trait. It preserves full Rime data compatibility, adds gradual habit-based candidate reranking, async typo correction, a native Win11 DWM rounded candidate window, a native settings app, and verified UILess support in games (e.g., Diablo II: Resurrected).*
 
-起因是一个具体的问题:小狼毫在暗黑破坏神 2 重制版(D2R)的聊天框里"不能输入"。查下来发现它其实是账户部署问题
-(见 [docs/p0-probe.md](docs/p0-probe.md)),但这个过程暴露了更根本的事——想做的几件事全部卡在**前端层**:
+---
 
-- 按上下文重排候选、上屏后整句纠错,都需要读/改应用里的文字,只有前端能做;
-- 候选异步刷新(模型算完再更新),librime 没有这种机制;
-- 游戏等 UILess 应用的候选窗策略是前端行为。
+## 核心特性
 
-所以决定自己掌握前端,引擎和数据继续用现成的(Rime 格式的寿命最长,Android/iOS/macOS/Linux 前端都读它)。
+- **分层解耦，长期兼容**：遵守寿命排序 `Rime 数据格式 > 引擎（Engine trait） > AI 模型 > 前端实现`。方案、词库、语法模型与同步格式完全兼容 Rime 生态；引擎藏在 Rust `Engine` trait 后，未来可平滑切换至 Yune 等纯 Rust 引擎。
+- **确定性快路径，全部本地不联网**：按键路径不碰网络、不放同步慢操作；日志全异步写盘，习惯数据后台防抖落盘；即使引擎重启或后台同步词库，按键也会安全退回直通输入，绝不卡死宿主应用。
+- **渐进式习惯排序（不因单次误选跳顶）**：纯 Rust 服务端实现的带时间衰减习惯重排器（30 天半衰期 + 起步门槛 `1.8` + 对数平滑增益），**选 1 次不动排名，连选 2~5 次自然靠前，长期不用自动退回**，彻底解决静态词库常用词靠后（如 `sm` 总先出「审美」而非「什么」）与激进调频乱跳的两难。
+- **异步错打纠正**：后台独立线程结合词频表与键位邻近模型，在不拖慢打字的前提下找回按键错位/颠倒/多按/少按（实测错打找回率从 9% 提升至 ~85%，正确输入误扰仅 3%）。
+- **原生轻量体验**：
+  - **候选窗**：Win11 原生 DWM 抗锯齿圆角与阴影（Win10 自动降级）、跟随系统深浅色、高 DPI 坐标物理像素校正、翻页指示（`▲`/`▼`）、鼠标悬停高亮、滚轮翻页与鼠标点选；
+  - **设置窗口与托盘菜单**：标准 Win32 原生界面（`typeinput-settings.exe`），DPI 自适应，支持热加载方案/标点策略/字体/字号/主题，一键同步词库、编辑习惯词表、查看日志与重启服务；
+  - **智能标点**：默认 `auto` 模式下中文用全角标点，Shift 切英文用半角，**数字后的 `. , :` 自动保持半角**（打 IP、小数、时间无需切换中英文）。
+- **多账户安全隔离 & 游戏 UILess 兼容**：每个 Windows 账户独立运行自己的 `server` 与 SID 命名管道（DACL 仅允许当前用户 + SYSTEM + 低完整性写入，绝不放开 `Everyone`）；完整支持 `ITfCandidateListUIElement` 与内联预编辑，已在《暗黑破坏神 2 重制版》（D2R）多账户场景实测可用。
 
-## 现状
+---
 
-| 阶段 | 状态 |
-|---|---|
-| P0 探针:量出 TSF 在真实应用(含 D2R)里的行为 | ✅ [p0-probe.md](docs/p0-probe.md) |
-| P1 能打字:tip.dll + server.exe + librime + 候选窗 | ✅ 核心完成,记事本和 D2R 里验证过 [p1-frontend.md](docs/p1-frontend.md) |
-| P1.5 完善:万象、词库积累与跨账户同步、简繁/中英、表情、候选窗打磨 | 进行中 [roadmap.md](docs/roadmap.md) |
-| P2~P4 本地 AI:候选重排、整句纠错 | 未开始 |
-| P5 安装包、签名、x86 | 未开始 |
+## 系统架构
 
-**这是早期开发版本,还不能当成品使用**:没有安装程序(用开发脚本部署,要管理员权限)、没有代码签名、
-候选窗没有鼠标点选、只做了 x64。已知限制全部显式列在 [p1-frontend.md](docs/p1-frontend.md) 第 6 节。
-
-## 结构
-
+```text
+应用进程（Notepad / 浏览器 / 游戏）
+  └── typeinput_tip.dll（薄 Rust TSF DLL，静态 CRT，COM 全覆盖 catch_unwind）
+        │  每用户独立命名管道（\\.\pipe\typeinput-<SID>-v1，带超时重叠 IO）
+        ▼
+typeinput-server.exe（每账户常驻 Rust 服务端）
+  ├── Core（会话管理 / 标点策略 / 全局状态持久化）
+  ├── Ranker（渐进式习惯重排器，30 天半衰期，异步防抖落盘 rank.tsv）
+  ├── Corrector（后台异步错打纠正线程，按 KEY_SEQ 主动让路）
+  ├── Engine trait ──► librime（动态加载 rime.dll，未来可换 Yune）
+  ├── Candidate UI（独立线程，Win11 DWM 原生圆角 / 深浅色 / 悬停 / 滚轮 / 点选）
+  └── Async Logger（有界队列异步写盘 + 2 MB 运行期轮转）
 ```
-应用进程 ── tip.dll(薄)── 命名管道(带版本号的协议,每个 Windows 账户一条)── server.exe ── librime(经 Engine trait)
-                                                                           └── 候选窗(GDI)
-                                                                           └── (规划)AI 客户端 ── 本地模型服务
-```
 
-- **数据层**:Rime 格式,不动。**引擎层**:librime C API 包在 `Engine` trait 后面,以后可换。
-- **按键路径确定且快;AI 永远在旁路**,模型慢/崩/没启动,打字退回普通 Rime。
-- **全部本地**,不联网。
-- 设计细节和取舍:[docs/architecture.md](docs/architecture.md)。
+### 实测性能基线（Windows 11 x64，Release + 万象拼音）
 
-## 构建与试用
+| 指标 | 实测数值 | 说明 |
+|---|---|---|
+| 管道状态往返（`GetStatus`） | **0.069 ms** | 本机命名管道 |
+| 字母按下 / 抬起 | **3.10 ms**（P99 7.9 ms）/ **0.100 ms** | 万象 20 个精简 Lua |
+| 服务端冷启动（引擎就绪） | **~8 ms** | 已编译用户目录 |
+| 新建会话（已有热词典） | **~0.5 ms** | 首次加载万象方案一次性 ~693 ms |
+| 习惯重排冷路径开销 | **0 ms** | 无达标习惯的输入直接跳过跨页拉取 |
 
-前置:Windows 10/11 x64、Rust(MSVC 工具链)、**已安装的小狼毫**(本项目直接加载它自带的 `rime.dll`,
-默认路径 `C:\Program Files\Rime\weasel-0.17.4`;不随仓库分发)。
+更多架构取舍与实测详情见 [docs/architecture.md](docs/architecture.md) 与 [docs/p1-frontend.md](docs/p1-frontend.md)。
 
-```
+---
+
+## 快速开始
+
+### 前置条件
+
+- Windows 10 / 11（x64）
+- Rust MSVC 工具链（`cargo` / `rustc`）
+- 已安装 [小狼毫 Weasel](https://rime.im/)（TypeInput 动态加载其自带的 `rime.dll` 与共享数据，默认自动探测安装目录，不随本仓库分发）
+
+### 1. 构建与部署
+
+```powershell
+# 克隆并编译优化版（GUI 子系统，无黑窗）
 cd ime
-cargo test --workspace      # 没装小狼毫时,依赖 rime.dll 的测试自动跳过
-cargo build
+cargo build --release
+cd ..
 
-# 部署(管理员 PowerShell;会往 C:\Program Files\TypeInput 复制文件并登记输入法,每次换个 -Name):
-#   -Build release 装优化构建(体积小、不弹控制台窗口);不加则用 target\debug
-powershell -ExecutionPolicy Bypass -File tools\install_tip.ps1 -Name tip_r1.dll -Build release -Autostart
+# 管理员 PowerShell 下部署（自动递增 tip_r*.dll 版本号、注册 TSF 并清理闲置旧 DLL）
+powershell -ExecutionPolicy Bypass -File ime\tools\install_tip.ps1 -Build release -Autostart
 ```
 
-然后在"设置 → 时间和语言 → 语言和区域 → 中文(简体)→ 键盘"里能看到 **TypeInput**,`Win+空格` 切换。
-首次使用时 server 由 tip 自动拉起,新账户第一次会在后台部署 Rime(约 19 秒),期间按键照常输入英文。
+完成后，在 **Windows 设置 → 时间和语言 → 语言和区域 → 中文(简体) → 键盘** 中即可看到 **TypeInput**，使用 `Win + 空格` 切换。
 
-撤销:管理员运行 `"C:\Program Files\TypeInput\tsfctl.exe" uninstall --machine --tip=main`,并删除 HKLM `Run` 里的 `TypeInputServer`(如果用过 `-Autostart`)。
+> [!NOTE]
+> 这会将未签名的本地 DLL 注册为系统 TSF 输入法并注入到切换至它的应用中，请仅在你了解并信任的机器上部署。
 
-> ⚠️ 这会把一个**未签名的 DLL 注册为系统输入法**并被注入到你切换到它的应用里。只在你理解后果的机器上试。
+### 2. 卸载
 
-**接入万象 + D2R 词库层**(可选,需要你已经部署过万象的 Rime 用户目录):
+在管理员 PowerShell 中运行：
 
+```powershell
+& "C:\Program Files\TypeInput\tsfctl.exe" uninstall --machine --tip=main
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name 'TypeInputServer' -ErrorAction SilentlyContinue
 ```
-# 1. 复制一份万象用户目录给 TypeInput 专用(不要和小狼毫共用,用户词库同一时间只能有一个进程打开)
+
+### 3. 接入万象拼音与自定义词库层（可选）
+
+如果你本机已有配置好的万象 Rime 用户目录（`%APPDATA%\Rime`），可复制一份专供 TypeInput 使用（**请勿与小狼毫共用同一目录**，LevelDB 同一时间仅允许单进程写入）：
+
+```powershell
 robocopy "%APPDATA%\Rime" "%APPDATA%\TypeInput\rime_wanxiang" /E /XD "*.userdb" sync log
-# 2. 叠词库层(可加 --fuzzy z_zh,en_eng 开模糊音)
 python -I tools\rime_layer.py "%APPDATA%\TypeInput\rime_wanxiang"
-# 3. 写 %APPDATA%\TypeInput\config.txt:
-#      schema = wanxiang
-#      rime_user_dir = %APPDATA%\TypeInput\rime_wanxiang
-#      punct = auto             # 标点策略(默认):中文模式用中文标点(。，);Shift 切英文后半角;
-#                               # 中文模式下数字后面的 . , : 也保持半角(IP/小数/时间不用切模式)
-#                               # 可选:ascii(永远半角) / chinese(永远交给引擎)
-#      state_file = %APPDATA%\TypeInput\state.txt   # 中/英、简/繁 的持久化位置(一般不用改)
-#      cand_font = Microsoft YaHei UI   # 候选窗字体(Windows 字体名;没有这个字体时自动用系统默认)
-#      cand_size = 18                   # 候选窗字号(96 DPI 逻辑像素,10~40;高 DPI 屏上自动放大)
-#      cand_theme = auto                # auto(跟随系统深浅色)/ light / dark
 ```
 
-**候选窗**(普通应用里由输入法自己画,游戏里交给游戏画):
-- **鼠标点选**:点哪个候选就上屏哪个(点在最上面的预编辑行不算);
-- 圆角、细边框,超长候选/注释按窗口最大宽度截断(带省略号);
-- 字体、字号、主题见上面的 `cand_*` 配置,改完重启 server 生效(杀 `typeinput-server.exe` 即可,tip 会拉起来)。
-  提权运行的应用里 Windows 会拦下输入法合成的按键,这时点选不生效(日志有记录),用数字键或空格照常选。
-- 缩放屏(125%/150%)上候选窗按显示器 DPI 放大,并修正了 DPI 不感知应用的光标坐标偏差。
+然后在任务栏右键 TypeInput 图标 → **设置…**（或直接编辑 `%APPDATA%\TypeInput\config.txt`）选择 `wanxiang` 方案并保存即可热生效。
 
-**托盘菜单**(任务栏的"中/英"按钮,右键):中文/英文、简体/繁体、**同步词库**、**打开配置目录**。
-中/英与简/繁是**全局**状态:切一次所有窗口都跟着变,重启后保持(写在 `state_file`)。
-菜单里的**设置…**会打开原生设置窗口:选方案、标点策略、候选字体/字号/主题;保存后立即热加载,不用手改配置文件或重启输入法。窗口里也能同步词库、打开配置目录。
+---
 
-**词库同步**:菜单里点"同步词库"会把本账户学到的词合并进同步目录,同时读回那里已有的词(后台跑,不卡打字)。
-同步目录就是 Rime 自己的规则:优先用用户目录 `installation.yaml` 里的 `sync_dir`,没写才用 `<rime_user_dir>\sync`。
-所以跨账户互通有两种做法:
+## 配置项速查
 
-```
-# 做法 A(Rime 原生,推荐):各账户的 installation.yaml 写同一个共享目录
-#   sync_dir: '\\nas\RimeSync'          (UNC 或本地/同步盘都行)
+配置文件默认位于 `%APPDATA%\TypeInput\config.txt`（`key = value` 格式，`#` 开头为注释，支持展开 `%APPDATA%` 等环境变量，大多数选项可在**设置窗口**直接修改并热加载）：
 
-# 做法 B:让 sync 目录指向同一处(管理员给每个账户建目录联接)
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `schema` | `luna_pinyin_simp` | 输入方案 ID（如 `wanxiang`） |
+| `rime_user_dir` | `%APPDATA%\TypeInput\rime` | 本账户独立的 Rime 用户目录 |
+| `rime_shared_dir` | 自动探测小狼毫 `data` | Rime 共享数据目录 |
+| `punct` | `auto` | `auto`（中文全角，数字后 `. , :` 半角，随 Shift 切换）/ `ascii` / `chinese` |
+| `cand_font` | `Microsoft YaHei UI` | 候选窗字体名 |
+| `cand_size` | `18` | 候选窗字号（96 DPI 逻辑像素，范围 `10`~`40`） |
+| `cand_theme` | `auto` | `auto`（跟随系统深浅色）/ `light` / `dark` |
+| `state_file` | `%APPDATA%\TypeInput\state.txt` | 全局中/英与简/繁状态持久化路径 |
+| `rank_file` | `%APPDATA%\TypeInput\rank.tsv` | 渐进式习惯排序表持久化路径 |
+| `log_dir` | `%LOCALAPPDATA%\TypeInput\log` | 异步日志目录（超过 2 MB 自动轮转为 `server.log.1`） |
+
+### 跨账户词库同步
+
+右键托盘图标点击 **同步词库**（或设置窗口内点击同步）会在后台合并本账户学习结果与同步目录，不阻塞打字。同步目录遵循 Rime 原生规则（优先读取 `installation.yaml` 的 `sync_dir`，否则使用 `<rime_user_dir>\sync`）：
+
+```powershell
+# 方式 A（推荐）：在各账户的 installation.yaml 中设置同一个 sync_dir（本地/NAS/同步盘）
+# 方式 B：用目录联接将各账户 sync 目录指向同一位置
 mklink /J "%APPDATA%\TypeInput\rime_wanxiang\sync" "D:\TypeInputSync"
 ```
 
-然后各账户在托盘里点一次"同步词库"即可互相合并。同步期间按键照常交给应用,结束后自动恢复。
+---
 
-注意:接万象后新建会话要 0.5 秒左右,tip 在后台连接,所以**刚激活输入法的前半秒按键会放行**成原始字母。
+## 开发与测试
 
-回归测试:`ime/target/debug/tsfhost.exe --tip main --keys nihao --then space` 应得到"你好";
-日志用 `dbgview.exe typeinput 600` 收集(先于被测应用启动)。
-一键回归(单测 + 真链路 7 个用例,不需要管理员):
+```powershell
+# 1. Rust 零警告门禁 + 全量单测（缺万象环境时依赖真引擎的 e2e 自动跳过）
+cd ime
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cd ..
 
-```
+# 2. Python 词库与工具单测
+python -m unittest discover -s tools -p "test_*.py" -v
+
+# 3. 本地真 TSF 链路一键回归（需已安装 tip 且存在万象用户目录，自动开启 TYPEINPUT_REQUIRE_E2E=1）
 powershell -ExecutionPolicy Bypass -File tools\regress.ps1
 ```
 
-## 仓库布局
+---
 
-| 路径 | 内容 |
+## 仓库结构
+
+| 路径 | 说明 |
 |---|---|
-| `ime/` | Rust 工作区:`proto` `engine` `ipc` `server` `tip`(正式)+ `probe_tip` `tsfctl` `tsfhost` `dbgview`(探针与工具) |
-| `data/rime/` | 叠在万象之上的数据层:D2R 词库 `d2r.tsv`、常见错误输入 `typo.tsv`(可审阅的纯文本) |
-| `tools/` | Python 脚本:直接驱动 `rime.dll` 做基线测评、延迟分析、无弹窗部署/同步;`rime_layer.py` 叠词库层、`rime_layer_check.py` 用真 librime 验证 |
-| `docs/` | 架构、调研与基线实测、P0/P1 记录、路线图、[踩坑记录](docs/lessons.md) |
+| `ime/crates/proto` | 零依赖手写小端长度前缀二进制协议（版本兼容，未知消息返回 `Unknown`） |
+| `ime/crates/ipc` | 每用户 SID 命名管道、低完整性 SDDL、带超时的重叠 IO 客户端 |
+| `ime/crates/engine` | `Engine` trait、动态 `rime.dll` 绑定、键位映射、配置解析与错打变体算法 |
+| `ime/crates/server` | 常驻服务端 `typeinput-server.exe` 与原生设置窗口 `typeinput-settings.exe` |
+| `ime/crates/tip` | 注入应用的薄 TSF DLL（`typeinput_tip.dll`），含语言栏托盘与后台重连 |
+| `ime/crates/{probe_tip,tsfctl,tsfhost,dbgview}` | P0 探针、TSF 注册工具、自动化回归宿主、跨账户日志收集器 |
+| `ime/tools/` | 开发部署脚本 `install_tip.ps1`、`install_dev.ps1` |
+| `data/rime/` | 叠在万象之上的可审阅纯文本词库层（`d2r.tsv`、`typo.tsv`） |
+| `tools/` | Python 测评、词库叠层、无弹窗部署/同步脚本及回归脚本 `regress.ps1` |
+| `docs/` | 完整设计、实测、路线图与踩坑记录文档 |
 
-## 文档
+---
 
-- [架构](docs/architecture.md) · [P1 实现说明](docs/p1-frontend.md) · [路线图](docs/roadmap.md) · [错打纠正](docs/typo-correction.md)
-- [P0 探针实测](docs/p0-probe.md) · [踩坑与更正记录](docs/lessons.md) · [调研与基线(历史)](docs/research.md)
+## 项目进度与已知限制
 
-## 致谢与关系
+| 阶段 | 状态 | 文档 |
+|---|---|---|
+| **P0 探针**：量出 TSF 与游戏 UILess 真实行为 | ✅ 完成 | [docs/p0-probe.md](docs/p0-probe.md) |
+| **P1 能打字**：`tip.dll` + `server.exe` + `librime` + 候选窗 | ✅ 完成 | [docs/p1-frontend.md](docs/p1-frontend.md) |
+| **P1.5 日常打磨**：万象词库层、错打纠正、习惯排序、词库同步、候选窗与设置窗口 | 🔄 接近收尾 | [docs/roadmap.md](docs/roadmap.md) |
+| **P2~P4 本地 AI**：离线评测、上下文异步重排、整句回改 | ⏳ 规划中 | [docs/architecture.md](docs/architecture.md) |
+| **P5 转正**：x86 DLL、正式安装/卸载器、代码签名 | ⏳ 规划中 | [docs/roadmap.md](docs/roadmap.md) |
 
-- [Rime / librime](https://rime.im)(BSD-3-Clause)提供引擎;[万象拼音](https://github.com/amzxyz/rime-wanxiang) 提供方案与语法模型思路。
-- 读过小狼毫(Weasel)的候选列表实现来核对 TSF 行为,**没有复制它的代码**。新酷音 `windows-chewing-tsf`、水杉 `msime-windows`
-  作为 Rust/TSF 先例被调研过(见 architecture.md 来源)。
-- 本项目与上述项目没有隶属关系。
+**当前已知限制**（显式列出，详述见 [docs/p1-frontend.md](docs/p1-frontend.md) 第 6 节）：
+- 仅提供 **x64** 构建（32 位应用待 P5 补齐 x86 DLL），尚无正式安装包与代码签名；
+- 提权运行的窗口中 Windows UIPI 会拦截合成按键，候选窗的鼠标点选与滚轮翻页在提权窗口内不生效（键盘数字键与翻页键照常可用）；
+- 候选窗当前基于 GDI 绘制，彩色 Emoji 渲染待迁移至 Direct2D/DirectWrite。
 
-## 许可证
+---
 
-[MIT](LICENSE)。(发布前请确认:如果以后借鉴 GPL 项目的代码,分发时整个项目需要按 GPL 处理。)
+## 文档导航
+
+- **设计架构**：[docs/architecture.md](docs/architecture.md) · [docs/p1-frontend.md](docs/p1-frontend.md) · [docs/typo-correction.md](docs/typo-correction.md)
+- **实测与经验**：[docs/p0-probe.md](docs/p0-probe.md) · [docs/lessons.md](docs/lessons.md) · [docs/research.md](docs/research.md)
+- **规划与变更**：[docs/roadmap.md](docs/roadmap.md) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
+
+## 致谢与协议
+
+- 感谢 [Rime / librime](https://rime.im/)（BSD-3-Clause）提供输入法引擎，以及 [万象拼音](https://github.com/amzxyz/rime-wanxiang) 提供词库方案与语法模型思路。
+- 调研参考过 [windows-chewing-tsf](https://github.com/chewing/windows-chewing-tsf)、[msime-windows](https://github.com/metasequoiaime/msime-windows) 与小狼毫的 TSF 交互约定，**未复制任何第三方 GPL 代码**。
+- 本项目基于 [MIT License](LICENSE) 开源。
